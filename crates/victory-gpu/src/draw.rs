@@ -682,7 +682,7 @@ fn report_mesh_profile(
     }
     let mut rows: Vec<_> = pipelines.into_iter().collect();
     rows.sort_unstable_by(|a, b| {
-        b.1.dispatches.cmp(&a.1.dispatches).then_with(|| b.1.groups.cmp(&a.1.groups))
+        b.1.dispatches.cmp(&a.1.dispatches).then_with(|| b.1.direct_groups.cmp(&a.1.groups))
     });
     rows.truncate(16);
     let rows: Vec<String> = rows
