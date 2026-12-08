@@ -234,6 +234,7 @@ These are existing settings, not a list of recommended overrides. Start with def
 | `VICTORY_LOG=warn` | Reduce logging verbosity |
 | `VICTORY_MESH_EXPANSION=0` | Disable the portable mesh expansion path; diagnostic only on unsupported hardware |
 | `VICTORY_MESH_BATCH=0` | Disable mesh batching for A/B testing |
+| `VICTORY_MESH_PROFILE=1` | Diagnostics build: report per-pipeline mesh dispatch counts and group-size buckets every 300 frames; profiling only, not for FPS benchmarks |
 | `VICTORY_INDIRECT_BATCH=0` | Disable indirect batching for A/B testing |
 | `VICTORY_ASYNC_SUBMIT=1` | Opt into preparing submissions on a worker when the queue supports it |
 | `VICTORY_JOIN_PARTS=8` | Allow up to eight submission parts to share resource preparation on the supported async path |

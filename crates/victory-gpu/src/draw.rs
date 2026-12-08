@@ -585,6 +585,134 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Opt-in, diagnostics-only mesh dispatch census. A 300-frame window is long
+/// enough to include repeated scene work without logging every dispatch.
+#[cfg(feature = "diagnostics")]
+#[derive(Default, Clone, Copy)]
+struct MeshProfileCounts {
+    dispatches: u64,
+    groups: u64,
+    max_groups: u32,
+    /// 0, 1-4, 5-16, 17-64, 65+ groups per dispatch.
+    buckets: [u64; 5],
+}
+
+#[cfg(feature = "diagnostics")]
+impl MeshProfileCounts {
+    fn add(&mut self, groups: u32) {
+        self.dispatches += 1;
+        self.groups += u64::from(groups);
+        self.max_groups = self.max_groups.max(groups);
+        let bucket = match groups {
+            0 => 0,
+            1..=4 => 1,
+            5..=16 => 2,
+            17..=64 => 3,
+            _ => 4,
+        };
+        self.buckets[bucket] += 1;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct MeshProfileWindow {
+    window: Option<u64>,
+    total: MeshProfileCounts,
+    pipelines: std::collections::HashMap<String, MeshProfileCounts>,
+}
+
+#[cfg(feature = "diagnostics")]
+fn profile_mesh_dispatch(name: &str, groups: u32) {
+    use std::sync::{Mutex, OnceLock};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_PROFILE").is_some_and(|v| v == "1")) {
+        return;
+    }
+
+    const WINDOW_FRAMES: u64 = 300;
+    static PROFILE: OnceLock<Mutex<MeshProfileWindow>> = OnceLock::new();
+    let frame = crate::frame::current();
+    let window = frame / WINDOW_FRAMES;
+    let profile = PROFILE.get_or_init(|| Mutex::new(MeshProfileWindow::default()));
+    let finished = {
+        let mut current = profile.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = if current.window.is_some_and(|previous| previous != window) {
+            Some((
+                current.window.take().expect("checked mesh profile window"),
+                std::mem::take(&mut current.total),
+                std::mem::take(&mut current.pipelines),
+            ))
+        } else {
+            None
+        };
+        current.window = Some(window);
+        current.total.add(groups);
+        current.pipelines.entry(name.to_owned()).or_default().add(groups);
+        finished
+    };
+
+    if let Some((finished_window, total, pipelines)) = finished {
+        report_mesh_profile(finished_window, total, pipelines);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn report_mesh_profile(
+    window: u64,
+    total: MeshProfileCounts,
+    pipelines: std::collections::HashMap<String, MeshProfileCounts>,
+) {
+    if total.dispatches == 0 {
+        return;
+    }
+    let mut rows: Vec<_> = pipelines.into_iter().collect();
+    rows.sort_unstable_by(|a, b| {
+        b.1.dispatches.cmp(&a.1.dispatches).then_with(|| b.1.groups.cmp(&a.1.groups))
+    });
+    rows.truncate(16);
+    let rows: Vec<String> = rows
+        .into_iter()
+        .map(|(name, counts)| {
+            let average = counts.groups as f64 / counts.dispatches.max(1) as f64;
+            format!(
+                "{name}: dispatches={} groups={} avg={average:.1} max={} buckets[0,1-4,5-16,17-64,65+]={:?}",
+                counts.dispatches, counts.groups, counts.max_groups, counts.buckets
+            )
+        })
+        .collect();
+    let average = total.groups as f64 / total.dispatches.max(1) as f64;
+    tracing::info!(
+        frame_start = window * 300,
+        frame_end = (window + 1) * 300,
+        dispatches = total.dispatches,
+        groups = total.groups,
+        avg_groups = average,
+        max_groups = total.max_groups,
+        buckets = ?total.buckets,
+        pipelines = ?rows,
+        "mesh dispatch profile"
+    );
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod mesh_profile_tests {
+    use super::MeshProfileCounts;
+
+    #[test]
+    fn mesh_profile_buckets_dispatch_group_counts() {
+        let mut counts = MeshProfileCounts::default();
+        for groups in [0, 1, 4, 5, 16, 17, 64, 65] {
+            counts.add(groups);
+        }
+        assert_eq!(counts.dispatches, 8);
+        assert_eq!(counts.groups, 172);
+        assert_eq!(counts.max_groups, 65);
+        assert_eq!(counts.buckets, [1, 2, 2, 2, 1]);
+    }
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -3586,6 +3714,8 @@ impl State {
             if mesh_test() != 1 && mesh_kept(self.pipeline)
                 && self.draw_expanded(list, p, m, ExpandedWork::Direct(x))
             {
+                #[cfg(feature = "diagnostics")]
+                profile_mesh_dispatch(&p.name, x);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
