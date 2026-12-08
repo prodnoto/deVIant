@@ -585,6 +585,153 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Opt-in, diagnostics-only mesh dispatch census. A 300-frame window is long
+/// enough to include repeated scene work without logging every dispatch.
+#[cfg(feature = "diagnostics")]
+#[derive(Default, Clone, Copy)]
+struct MeshProfileCounts {
+    dispatches: u64,
+    direct_dispatches: u64,
+    indirect_dispatches: u64,
+    direct_groups: u64,
+    max_direct_groups: u32,
+    /// Direct dispatches: 0, 1-4, 5-16, 17-64, 65+ groups.
+    direct_buckets: [u64; 5],
+}
+
+#[cfg(feature = "diagnostics")]
+impl MeshProfileCounts {
+    fn add_direct(&mut self, groups: u32) {
+        self.dispatches += 1;
+        self.direct_dispatches += 1;
+        self.direct_groups += u64::from(groups);
+        self.max_direct_groups = self.max_direct_groups.max(groups);
+        let bucket = match groups {
+            0 => 0,
+            1..=4 => 1,
+            5..=16 => 2,
+            17..=64 => 3,
+            _ => 4,
+        };
+        self.direct_buckets[bucket] += 1;
+    }
+
+    fn add_indirect(&mut self) {
+        self.dispatches += 1;
+        self.indirect_dispatches += 1;
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct MeshProfileWindow {
+    window: Option<u64>,
+    total: MeshProfileCounts,
+    pipelines: std::collections::HashMap<String, MeshProfileCounts>,
+}
+
+#[cfg(feature = "diagnostics")]
+fn profile_mesh_dispatch(name: &str, groups: Option<u32>) {
+    use std::sync::{Mutex, OnceLock};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_PROFILE").is_some_and(|v| v == "1")) {
+        return;
+    }
+
+    const WINDOW_FRAMES: u64 = 300;
+    static PROFILE: OnceLock<Mutex<MeshProfileWindow>> = OnceLock::new();
+    let frame = crate::frame::current();
+    let window = frame.saturating_sub(1) / WINDOW_FRAMES;
+    let profile = PROFILE.get_or_init(|| Mutex::new(MeshProfileWindow::default()));
+    let finished = {
+        let mut current = profile.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = if current.window.is_some_and(|previous| previous != window) {
+            Some((
+                current.window.take().expect("checked mesh profile window"),
+                std::mem::take(&mut current.total),
+                std::mem::take(&mut current.pipelines),
+            ))
+        } else {
+            None
+        };
+        current.window = Some(window);
+        if let Some(groups) = groups {
+            current.total.add_direct(groups);
+            current.pipelines.entry(name.to_owned()).or_default().add_direct(groups);
+        } else {
+            current.total.add_indirect();
+            current.pipelines.entry(name.to_owned()).or_default().add_indirect();
+        }
+        finished
+    };
+
+    if let Some((finished_window, total, pipelines)) = finished {
+        report_mesh_profile(finished_window, total, pipelines);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn report_mesh_profile(
+    window: u64,
+    total: MeshProfileCounts,
+    pipelines: std::collections::HashMap<String, MeshProfileCounts>,
+) {
+    if total.dispatches == 0 {
+        return;
+    }
+    let mut rows: Vec<_> = pipelines.into_iter().collect();
+    rows.sort_unstable_by(|a, b| {
+        b.1.dispatches.cmp(&a.1.dispatches).then_with(|| b.1.direct_groups.cmp(&a.1.direct_groups))
+    });
+    rows.truncate(16);
+    let rows: Vec<String> = rows
+        .into_iter()
+        .map(|(name, counts)| {
+            let average = counts.direct_groups as f64 / counts.direct_dispatches.max(1) as f64;
+            format!(
+                "{name}: dispatches={} direct={} indirect={} direct_groups={} avg_direct_groups={average:.1} max_direct_groups={} direct_buckets[0,1-4,5-16,17-64,65+]={:?}",
+                counts.dispatches, counts.direct_dispatches, counts.indirect_dispatches,
+                counts.direct_groups, counts.max_direct_groups, counts.direct_buckets
+            )
+        })
+        .collect();
+    let average = total.direct_groups as f64 / total.direct_dispatches.max(1) as f64;
+    tracing::info!(
+        frame_start = window * 300 + 1,
+        frame_end = (window + 1) * 300,
+        dispatches = total.dispatches,
+        direct_dispatches = total.direct_dispatches,
+        indirect_dispatches = total.indirect_dispatches,
+        direct_groups = total.direct_groups,
+        avg_direct_groups = average,
+        max_direct_groups = total.max_direct_groups,
+        direct_buckets = ?total.direct_buckets,
+        pipelines = ?rows,
+        "mesh dispatch profile"
+    );
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod mesh_profile_tests {
+    use super::MeshProfileCounts;
+
+    #[test]
+    fn mesh_profile_buckets_dispatch_group_counts() {
+        let mut counts = MeshProfileCounts::default();
+        for groups in [0, 1, 4, 5, 16, 17, 64, 65] {
+            counts.add_direct(groups);
+        }
+        counts.add_indirect();
+        assert_eq!(counts.dispatches, 9);
+        assert_eq!(counts.direct_dispatches, 8);
+        assert_eq!(counts.indirect_dispatches, 1);
+        assert_eq!(counts.direct_groups, 172);
+        assert_eq!(counts.max_direct_groups, 65);
+        assert_eq!(counts.direct_buckets, [1, 2, 2, 2, 1]);
+    }
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -3586,6 +3733,8 @@ impl State {
             if mesh_test() != 1 && mesh_kept(self.pipeline)
                 && self.draw_expanded(list, p, m, ExpandedWork::Direct(x))
             {
+                #[cfg(feature = "diagnostics")]
+                profile_mesh_dispatch(&p.name, Some(x));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4994,6 +5143,8 @@ impl State {
                     why("expanded mesh bindings refused");
                     return false;
                 }
+                #[cfg(feature = "diagnostics")]
+                profile_mesh_dispatch(&p.name, None);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -5016,6 +5167,8 @@ impl State {
                 why("expanded mesh bindings refused");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            profile_mesh_dispatch(&p.name, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
