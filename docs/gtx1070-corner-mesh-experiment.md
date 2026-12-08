@@ -21,10 +21,11 @@ $env:VICTORY_LOG = 'info'
 
 The profiler emits one summary after each 300-frame window. It reports:
 
-- Total mesh dispatches and dispatched groups.
-- Dispatches grouped by host mesh pipeline name (mesh and pixel shader hashes).
-- Average and maximum groups per dispatch.
-- Dispatch-size buckets: 0, 1–4, 5–16, 17–64, and 65+ groups.
+- Direct and indirect mesh dispatch counts, grouped by host mesh pipeline name (mesh and pixel shader hashes).
+- Average and maximum groups per direct dispatch.
+- Direct dispatch-size buckets: 0, 1–4, 5–16, 17–64, and 65+ groups.
+
+Indirect arguments are GPU-resident and may not be current in the CPU shadow when the command is recorded. The profiler therefore counts indirect dispatches but does not guess their group counts or include them in the direct-size buckets.
 
 The report is emitted when the next window begins. Let the title run for at least 301 frames to receive the first complete window. The profiler is diagnostics-only and adds CPU work; unset it for representative FPS measurements.
 

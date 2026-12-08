@@ -591,18 +591,21 @@ pub(crate) fn drawn() -> u64 {
 #[derive(Default, Clone, Copy)]
 struct MeshProfileCounts {
     dispatches: u64,
-    groups: u64,
-    max_groups: u32,
-    /// 0, 1-4, 5-16, 17-64, 65+ groups per dispatch.
-    buckets: [u64; 5],
+    direct_dispatches: u64,
+    indirect_dispatches: u64,
+    direct_groups: u64,
+    max_direct_groups: u32,
+    /// Direct dispatches: 0, 1-4, 5-16, 17-64, 65+ groups.
+    direct_buckets: [u64; 5],
 }
 
 #[cfg(feature = "diagnostics")]
 impl MeshProfileCounts {
-    fn add(&mut self, groups: u32) {
+    fn add_direct(&mut self, groups: u32) {
         self.dispatches += 1;
-        self.groups += u64::from(groups);
-        self.max_groups = self.max_groups.max(groups);
+        self.direct_dispatches += 1;
+        self.direct_groups += u64::from(groups);
+        self.max_direct_groups = self.max_direct_groups.max(groups);
         let bucket = match groups {
             0 => 0,
             1..=4 => 1,
@@ -610,7 +613,12 @@ impl MeshProfileCounts {
             17..=64 => 3,
             _ => 4,
         };
-        self.buckets[bucket] += 1;
+        self.direct_buckets[bucket] += 1;
+    }
+
+    fn add_indirect(&mut self) {
+        self.dispatches += 1;
+        self.indirect_dispatches += 1;
     }
 }
 
@@ -623,7 +631,7 @@ struct MeshProfileWindow {
 }
 
 #[cfg(feature = "diagnostics")]
-fn profile_mesh_dispatch(name: &str, groups: u32) {
+fn profile_mesh_dispatch(name: &str, groups: Option<u32>) {
     use std::sync::{Mutex, OnceLock};
 
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -648,8 +656,13 @@ fn profile_mesh_dispatch(name: &str, groups: u32) {
             None
         };
         current.window = Some(window);
-        current.total.add(groups);
-        current.pipelines.entry(name.to_owned()).or_default().add(groups);
+        if let Some(groups) = groups {
+            current.total.add_direct(groups);
+            current.pipelines.entry(name.to_owned()).or_default().add_direct(groups);
+        } else {
+            current.total.add_indirect();
+            current.pipelines.entry(name.to_owned()).or_default().add_indirect();
+        }
         finished
     };
 
@@ -675,22 +688,25 @@ fn report_mesh_profile(
     let rows: Vec<String> = rows
         .into_iter()
         .map(|(name, counts)| {
-            let average = counts.groups as f64 / counts.dispatches.max(1) as f64;
+            let average = counts.direct_groups as f64 / counts.direct_dispatches.max(1) as f64;
             format!(
-                "{name}: dispatches={} groups={} avg={average:.1} max={} buckets[0,1-4,5-16,17-64,65+]={:?}",
-                counts.dispatches, counts.groups, counts.max_groups, counts.buckets
+                "{name}: dispatches={} direct={} indirect={} direct_groups={} avg_direct_groups={average:.1} max_direct_groups={} direct_buckets[0,1-4,5-16,17-64,65+]={:?}",
+                counts.dispatches, counts.direct_dispatches, counts.indirect_dispatches,
+                counts.direct_groups, counts.max_direct_groups, counts.direct_buckets
             )
         })
         .collect();
-    let average = total.groups as f64 / total.dispatches.max(1) as f64;
+    let average = total.direct_groups as f64 / total.direct_dispatches.max(1) as f64;
     tracing::info!(
         frame_start = window * 300,
         frame_end = (window + 1) * 300,
         dispatches = total.dispatches,
-        groups = total.groups,
-        avg_groups = average,
-        max_groups = total.max_groups,
-        buckets = ?total.buckets,
+        direct_dispatches = total.direct_dispatches,
+        indirect_dispatches = total.indirect_dispatches,
+        direct_groups = total.direct_groups,
+        avg_direct_groups = average,
+        max_direct_groups = total.max_direct_groups,
+        direct_buckets = ?total.direct_buckets,
         pipelines = ?rows,
         "mesh dispatch profile"
     );
@@ -704,12 +720,15 @@ mod mesh_profile_tests {
     fn mesh_profile_buckets_dispatch_group_counts() {
         let mut counts = MeshProfileCounts::default();
         for groups in [0, 1, 4, 5, 16, 17, 64, 65] {
-            counts.add(groups);
+            counts.add_direct(groups);
         }
-        assert_eq!(counts.dispatches, 8);
-        assert_eq!(counts.groups, 172);
-        assert_eq!(counts.max_groups, 65);
-        assert_eq!(counts.buckets, [1, 2, 2, 2, 1]);
+        counts.add_indirect();
+        assert_eq!(counts.dispatches, 9);
+        assert_eq!(counts.direct_dispatches, 8);
+        assert_eq!(counts.indirect_dispatches, 1);
+        assert_eq!(counts.direct_groups, 172);
+        assert_eq!(counts.max_direct_groups, 65);
+        assert_eq!(counts.direct_buckets, [1, 2, 2, 2, 1]);
     }
 }
 
@@ -3715,7 +3734,7 @@ impl State {
                 && self.draw_expanded(list, p, m, ExpandedWork::Direct(x))
             {
                 #[cfg(feature = "diagnostics")]
-                profile_mesh_dispatch(&p.name, x);
+                profile_mesh_dispatch(&p.name, Some(x));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5124,6 +5143,8 @@ impl State {
                     why("expanded mesh bindings refused");
                     return false;
                 }
+                #[cfg(feature = "diagnostics")]
+                profile_mesh_dispatch(&p.name, None);
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
@@ -5146,6 +5167,8 @@ impl State {
                 why("expanded mesh bindings refused");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            profile_mesh_dispatch(&p.name, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
