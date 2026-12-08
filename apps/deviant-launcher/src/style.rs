@@ -13,10 +13,10 @@ pub const ERROR: Color32 = Color32::from_rgb(255, 139, 151);
 
 pub fn install(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = vec2(8.0, 6.0);
-    style.spacing.button_padding = vec2(10.0, 5.0);
+    style.spacing.item_spacing = vec2(9.0, 8.0);
+    style.spacing.button_padding = vec2(12.0, 7.0);
     style.spacing.interact_size.y = 31.0;
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
     for (role, size) in [
         (TextStyle::Small, 12.0),
         (TextStyle::Body, 14.0),
@@ -83,7 +83,7 @@ pub fn install(ctx: &Context) {
     ctx.set_fonts(def);
 }
 
-fn branding() -> anyhow::Result<([usize; 2], Vec<u8>)> {
+pub fn wordmark() -> anyhow::Result<ColorImage> {
     let source = include_bytes!("../../../docs/branding/banner.png");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(source));
     decoder.set_transformations(
@@ -102,17 +102,6 @@ fn branding() -> anyhow::Result<([usize; 2], Vec<u8>)> {
         (width, height, frame.color_type) == (1280, 640, png::ColorType::Rgba),
         "unexpected branding image layout"
     );
-    bytes.truncate(frame.buffer_size());
-    Ok(([width, height], bytes))
-}
-
-pub fn banner() -> anyhow::Result<ColorImage> {
-    let (size, bytes) = branding()?;
-    Ok(ColorImage::from_rgba_unmultiplied(size, &bytes))
-}
-
-pub fn wordmark() -> anyhow::Result<ColorImage> {
-    let ([width, _], bytes) = branding()?;
     // Isolate the original white and pink artwork from the banner's dark
     // background. The crop excludes the tagline beneath the wordmark.
     let (x0, x1, y0, y1) = (269, 1009, 234, 383);
@@ -163,7 +152,10 @@ pub fn logo(ui: &mut Ui, logo: &TextureHandle, width: f32) {
 
 pub fn card(ui: &mut Ui, children: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .inner_margin(Margin::symmetric(0, 8))
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(6)
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             children(ui);
@@ -182,98 +174,130 @@ pub fn key_value(ui: &mut Ui, key: &str, value: impl Into<WidgetText>) {
     });
 }
 
-pub fn nav(ui: &mut Ui, text: &str, active: bool) -> Response {
-    let font = FontId::proportional(14.0);
-    let galley = ui.painter().layout_no_wrap(text.into(), font, TEXT);
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(galley.size().x + 25.0, 42.0), Sense::click());
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Home,
+    Chip,
+    Cache,
+    Log,
+    Settings,
+}
+
+pub fn nav(ui: &mut Ui, text: &str, icon: Icon, active: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 37.0), Sense::click());
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, text)
     });
+    let p = ui.painter();
+    if active || response.hovered() || response.has_focus() {
+        p.rect_filled(
+            rect,
+            5,
+            if active {
+                Color32::from_rgb(50, 29, 43)
+            } else {
+                SURFACE
+            },
+        );
+    }
+    if active {
+        p.rect_filled(
+            Rect::from_min_size(rect.left_top() + vec2(0.0, 8.0), vec2(2.0, 21.0)),
+            1,
+            PINK,
+        );
+    }
     let color = if active {
-        PINK
+        Color32::from_rgb(255, 130, 178)
     } else if response.hovered() {
         TEXT
     } else {
         MUTED
     };
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect.shrink(2.0), 4, SURFACE);
-    }
-    let position = rect.center() - galley.size() / 2.0;
-    let width = galley.size().x;
-    ui.painter()
-        .galley_with_override_text_color(position, galley, color);
-    if active {
-        ui.painter().rect_filled(
-            Rect::from_center_size(rect.center_bottom() - vec2(0.0, 2.0), vec2(width, 2.0)),
-            1,
-            PINK,
-        );
-    }
-    response
-}
-
-pub fn hero(ui: &mut Ui, texture: &TextureHandle) {
-    let width = ui.available_width();
-    let height = (width / 2.85).min(244.0);
-    let crop = height / width;
-    let middle = 0.465;
-    ui.add(
-        Image::new(texture)
-            .fit_to_exact_size(vec2(width, height))
-            .maintain_aspect_ratio(false)
-            .uv(Rect::from_min_max(
-                pos2(0.0, middle - crop),
-                pos2(1.0, middle + crop),
-            ))
-            .corner_radius(6)
-            .alt_text("deVIant — still in the game"),
-    );
-}
-
-pub fn launch_button(ui: &mut Ui, size: Vec2, text: &str, enabled: bool) -> Response {
-    ui.scope(|ui| {
-        let v = ui.visuals_mut();
-        for (state, color) in [
-            (&mut v.widgets.inactive, Color32::from_rgb(195, 0, 82)),
-            (&mut v.widgets.hovered, Color32::from_rgb(219, 0, 92)),
-            (&mut v.widgets.active, Color32::from_rgb(169, 0, 71)),
-            (&mut v.widgets.open, Color32::from_rgb(169, 0, 71)),
-        ] {
-            state.bg_fill = color;
-            state.weak_bg_fill = color;
-            state.bg_stroke = Stroke::NONE;
+    let origin = rect.left_center() + vec2(12.0, -8.0);
+    let pt = |x, y| origin + vec2(x, y);
+    let stroke = Stroke::new(1.35_f32, color);
+    let path = |coords: &[(f32, f32)]| {
+        p.add(Shape::line(
+            coords.iter().map(|&(x, y)| pt(x, y)).collect(),
+            stroke,
+        ));
+    };
+    match icon {
+        Icon::Home => path(&[
+            (1., 7.),
+            (8., 1.),
+            (15., 7.),
+            (14., 7.),
+            (14., 15.),
+            (10., 15.),
+            (10., 10.),
+            (6., 10.),
+            (6., 15.),
+            (2., 15.),
+            (2., 7.),
+        ]),
+        Icon::Chip => {
+            path(&[(4., 4.), (12., 4.), (12., 12.), (4., 12.), (4., 4.)]);
+            for offset in [5., 8., 11.] {
+                path(&[(offset, 1.), (offset, 4.)]);
+                path(&[(offset, 12.), (offset, 15.)]);
+                path(&[(1., offset), (4., offset)]);
+                path(&[(12., offset), (15., offset)]);
+            }
         }
-        let button = Button::new(
-            RichText::new(text)
-                .size(20.0)
-                .strong()
-                .color(Color32::WHITE),
-        )
-        .min_size(size);
-        ui.add_enabled(enabled, button)
-    })
-    .inner
-}
-
-pub fn launch_menu(
-    ui: &mut Ui,
-    size: Vec2,
-    enabled: bool,
-    label: &str,
-    menu: impl FnOnce(&mut Ui),
-) {
-    let response = launch_button(ui, size, "", enabled).on_hover_text(label);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
-    let center = response.rect.center();
-    ui.painter().add(Shape::line(
-        vec![
-            center + vec2(-4.0, -2.0),
-            center + vec2(0.0, 2.0),
-            center + vec2(4.0, -2.0),
-        ],
-        Stroke::new(1.5_f32, if enabled { Color32::WHITE } else { MUTED }),
-    ));
-    Popup::menu(&response).show(menu);
+        Icon::Cache => {
+            path(&[
+                (1., 6.),
+                (3., 2.),
+                (13., 2.),
+                (15., 6.),
+                (15., 14.),
+                (1., 14.),
+                (1., 6.),
+                (15., 6.),
+            ]);
+            path(&[(4., 10.), (6., 10.)]);
+        }
+        Icon::Log => {
+            path(&[
+                (3., 1.),
+                (10., 1.),
+                (14., 5.),
+                (14., 15.),
+                (3., 15.),
+                (3., 1.),
+            ]);
+            path(&[(6., 7.), (11., 7.)]);
+            path(&[(6., 11.), (11., 11.)]);
+        }
+        Icon::Settings => {
+            path(&[
+                (6., 1.),
+                (10., 1.),
+                (11., 3.),
+                (14., 4.),
+                (15., 8.),
+                (13., 10.),
+                (13., 13.),
+                (9., 15.),
+                (6., 14.),
+                (3., 14.),
+                (1., 10.),
+                (2., 7.),
+                (2., 4.),
+                (5., 3.),
+                (6., 1.),
+            ]);
+            p.circle_stroke(pt(8., 8.), 2.4, stroke);
+        }
+    }
+    p.text(
+        rect.left_center() + vec2(37., 0.),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(14.),
+        color,
+    );
+    response
 }

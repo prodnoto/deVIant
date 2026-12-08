@@ -13,9 +13,7 @@ use victory_gpu::capabilities::Hardware;
 use crate::{
     platform::{self, Dialog},
     runtime::{self, Execution, Job, Logs, Prepared},
-    storage::{
-        self, Behavior, CacheStats, Console, KnownGood, Preset, Profile, Profiles, Settings, Store,
-    },
+    storage::{self, Behavior, CacheStats, Console, KnownGood, Preset, Settings, Store},
     style::*,
 };
 
@@ -26,46 +24,31 @@ mod views;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Play,
-    Setup,
-    Shaders,
+    Home,
     Settings,
+    Storage,
+    System,
     Diagnostics,
-    Developer,
 }
 
 impl Page {
-    const ALL: [Self; 4] = [Self::Play, Self::Setup, Self::Shaders, Self::Settings];
+    const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Settings,
+        Self::Storage,
+        Self::System,
+        Self::Diagnostics,
+    ];
 
-    fn label(self, ru: bool) -> &'static str {
+    fn description(self) -> (&'static str, &'static str, Icon) {
         match self {
-            Self::Play => tr(ru, "Play", "Играть"),
-            Self::Setup => tr(ru, "Game Setup", "Игра"),
-            Self::Shaders => tr(ru, "Shaders", "Шейдеры"),
-            Self::Settings => tr(ru, "Settings", "Настройки"),
-            Self::Diagnostics => tr(ru, "Diagnostics", "Диагностика"),
-            Self::Developer => tr(ru, "Developer Tools", "Инструменты"),
+            Self::Home => ("Home", "Главная", Icon::Home),
+            Self::Settings => ("Settings", "Настройки", Icon::Settings),
+            Self::Storage => ("Storage", "Хранилище", Icon::Cache),
+            Self::System => ("System", "Система", Icon::Chip),
+            Self::Diagnostics => ("Diagnostics", "Диагностика", Icon::Log),
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Launch,
-    Prepare,
-    PrepareLaunch,
-    Diagnostics,
-    Shaders,
-    Warm,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsPage {
-    General,
-    Storage,
-    System,
-    Updates,
-    Advanced,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,8 +75,11 @@ impl Field {
             Self::Runtime => ("Runtime executable", "Исполняемый файл runtime"),
             Self::Game => ("Game package", "Папка игры"),
             Self::Cache => ("Cache directory", "Каталог кэша"),
-            Self::Data => ("Persistent data", "Постоянные данные"),
-            Self::Logs => ("Logs (optional)", "Логи (необязательно)"),
+            Self::Data => (
+                "Persistent data and saves",
+                "Постоянные данные и сохранения",
+            ),
+            Self::Logs => ("Log directory (optional)", "Каталог логов (необязательно)"),
         }
     }
     fn set(self, settings: &mut Settings, path: PathBuf) {
@@ -114,10 +100,7 @@ enum Event {
     Import(Result<Option<storage::Paths>>),
     Ready(Result<Box<Prepared>>),
     Started(Job, Arc<Prepared>),
-    Finished(Job, Result<Option<Execution>>),
-    ShadersFinished(runtime::ShaderReport),
-    CacheVerified(Result<runtime::CacheCheck>),
-    ProfileImported(Result<Option<Profile>>),
+    Finished(Job, Result<Execution>),
     Cache(
         storage::Paths,
         PathBuf,
@@ -127,12 +110,7 @@ enum Event {
     Backup(Result<Option<PathBuf>>),
     Clear(Result<()>),
     Releases(Result<Option<platform::Release>>),
-    Exported(Result<bool>, ExportKind),
-}
-
-enum ExportKind {
-    Profile,
-    Report,
+    Export(Result<bool>),
 }
 
 #[derive(Clone, Copy)]
@@ -166,8 +144,8 @@ pub fn run() -> Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([800.0, 730.0])
-            .with_min_inner_size([470.0, 390.0]),
+            .with_inner_size([1010.0, 710.0])
+            .with_min_inner_size([590.0, 400.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -186,16 +164,7 @@ pub fn run() -> Result<()> {
             let logo = cc
                 .egui_ctx
                 .load_texture("deVIant wordmark", mark, TextureOptions::LINEAR);
-            let banner =
-                cc.egui_ctx
-                    .load_texture("deVIant banner", banner()?, TextureOptions::LINEAR);
-            Ok(Box::new(Launcher::new(
-                store,
-                logo,
-                banner,
-                owner,
-                &cc.egui_ctx,
-            )))
+            Ok(Box::new(Launcher::new(store, logo, owner, &cc.egui_ctx)))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
@@ -204,16 +173,9 @@ pub fn run() -> Result<()> {
 struct Launcher {
     store: Store,
     settings: Settings,
-    profiles: Profiles,
-    profile_name: String,
-    pending_profile: Option<Profile>,
-    compare_profile: Option<String>,
-    confirm_delete_profile: bool,
     owner: isize,
     logo: TextureHandle,
-    banner: TextureHandle,
     page: Page,
-    settings_page: SettingsPage,
     first_run: bool,
     initial_error: Option<String>,
     error: Option<String>,
@@ -257,51 +219,24 @@ struct Launcher {
     confirm_clear: bool,
     clear_kind: storage::CacheKind,
     restored_on_exit: bool,
-    shader_report: Option<runtime::ShaderReport>,
-    cache_check: Option<runtime::CacheCheck>,
-    preparation_failed: bool,
-    warm_report: Option<(u64, u64, u64)>,
-    preparing: bool,
-    cache_counts: Option<(u64, u64)>,
 }
 
 impl Launcher {
-    fn new(
-        store: Store,
-        logo: TextureHandle,
-        banner: TextureHandle,
-        owner: isize,
-        ctx: &Context,
-    ) -> Self {
+    fn new(store: Store, logo: TextureHandle, owner: isize, ctx: &Context) -> Self {
         let (tx, rx) = mpsc::channel();
-        let ((settings, profiles), first_run, initial_error) = match store.library() {
-            Ok(Some(library)) => (library, false, None),
-            result => {
-                let settings = Settings::default();
-                let profiles = Profiles::new(&settings);
-                (
-                    (settings, profiles),
-                    true,
-                    result.err().map(|error| format!("{error:#}")),
-                )
-            }
+        let (settings, first_run, initial_error) = match store.load() {
+            Ok(Some(settings)) => (settings, false, None),
+            Ok(None) => (Settings::default(), true, None),
+            Err(error) => (Settings::default(), true, Some(format!("{error:#}"))),
         };
         let good = store.good().ok().flatten();
         let last_run = store.last_run().ok().flatten();
-        let cache_counts = last_run.as_ref().and_then(|run| run.cache_counts);
         let mut this = Self {
             store,
             settings,
-            profiles,
-            profile_name: String::new(),
-            pending_profile: None,
-            compare_profile: None,
-            confirm_delete_profile: false,
             owner,
             logo,
-            banner,
-            page: Page::Play,
-            settings_page: SettingsPage::General,
+            page: Page::Home,
             first_run,
             initial_error,
             error: None,
@@ -345,12 +280,6 @@ impl Launcher {
             confirm_clear: false,
             clear_kind: storage::CacheKind::Both,
             restored_on_exit: false,
-            shader_report: None,
-            cache_check: None,
-            preparation_failed: false,
-            warm_report: None,
-            preparing: false,
-            cache_counts,
         };
         this.probe(ctx);
         this.detect(ctx, false);
@@ -405,26 +334,11 @@ impl Launcher {
         self.valid = false;
         self.cache = None;
         self.storage_detail.clear();
-        self.invalidate_preparation();
         self.validate_at = Some(Instant::now() + Duration::from_millis(450));
     }
 
     fn persist_preferences(&mut self) {
-        self.valid = false;
-        self.invalidate_preparation();
         self.validate_at = Some(Instant::now() + Duration::from_millis(450));
-    }
-
-    fn invalidate_preparation(&mut self) {
-        self.shader_report = None;
-        self.cache_check = None;
-        self.preparation_failed = false;
-        self.warm_report = None;
-    }
-
-    fn save_settings(&mut self) -> Result<()> {
-        self.profiles.capture(&self.settings);
-        self.store.save(&self.settings, &self.profiles)
     }
 
     fn changed_path(&mut self, field: Field, path: PathBuf) {
@@ -473,11 +387,6 @@ impl Launcher {
                 || self.settings.paths.data_dir.as_os_str().is_empty()
             {
                 storage::recommend_storage(&mut self.settings, false);
-            }
-            if self.initial_error.is_none()
-                && let Err(error) = self.save_settings()
-            {
-                self.fail("settings", error);
             }
             if self.complete_paths() {
                 self.validate(ctx);
@@ -547,10 +456,7 @@ impl Launcher {
     }
 
     fn refresh_cache(&mut self, ctx: &Context) {
-        if self.scanning
-            || matches!(self.work, Some(Work::Run(_)))
-            || self.settings.paths.cache_dir.as_os_str().is_empty()
-        {
+        if self.scanning || self.settings.paths.cache_dir.as_os_str().is_empty() {
             return;
         }
         self.scanning = true;
@@ -576,139 +482,76 @@ impl Launcher {
         });
     }
 
-    fn verify_cache(&mut self, ctx: &Context) {
-        if let Some(prepared) = self
-            .prepared
-            .clone()
-            .filter(|_| self.valid && self.work.is_none())
-        {
-            self.work(Work::Validate);
-            let root = self.store.root.clone();
-            self.task(ctx, move || {
-                Event::CacheVerified((|| {
-                    let _gpu = platform::game_lock()?;
-                    prepared.check_shader_cache(&root)
-                })())
-            });
-        }
-    }
-
-    fn execute(&mut self, ctx: &Context, action: Action) {
-        if !self.ready() {
+    fn execute(&mut self, ctx: &Context, job: Job) {
+        if !self.valid {
             return;
         }
-        let launches = matches!(
-            action,
-            Action::Launch | Action::PrepareLaunch | Action::Diagnostics
-        );
-        let prepare = matches!(action, Action::Prepare | Action::PrepareLaunch);
-        let job = match action {
-            Action::Launch | Action::PrepareLaunch | Action::Diagnostics => Job::Launch,
-            Action::Prepare | Action::Shaders => Job::Shaders,
-            Action::Warm => Job::Warm,
-        };
-        let mut settings = self.settings.clone();
-        if action == Action::Diagnostics {
-            settings
-                .overrides
-                .insert("VICTORY_LOG".into(), "info,victory_gpu::frame=debug".into());
-        }
-        self.preparing = !launches || prepare || settings.precompile;
-        self.preparation_failed = false;
-        self.work(Work::Run(if prepare { Job::Shaders } else { job }));
+        self.work(Work::Run(job));
         self.last_exit = None;
         self.used = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.live = Logs::default();
         let cancel = self.cancel.clone();
         let logs = self.live.clone();
-        if launches {
+        let settings = self.settings.clone();
+        if job == Job::Launch {
             self.launched_settings = Some(settings.clone());
         }
         let root = self.store.root.clone();
         let notify = self.tx.clone();
         let checked = self.prepared.clone();
+        let adapter = self
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.as_ref().ok())
+            .map(runtime::hardware_summary)
+            .unwrap_or_default();
         let context = ctx.clone();
         self.task(ctx, move || {
-            let result = (|| {
-                let _gpu = platform::game_lock()?;
-                let prepared = Arc::new(runtime::prepare(&settings, &root, checked.as_deref())?);
-                let _cache = storage::operation_lock(&prepared.layout.paths.cache_dir)?;
-                let run = |operation| {
-                    let mut live = logs.lock().unwrap();
-                    live.progress = None;
-                    if operation == Job::Shaders {
-                        live.shader_summary = None;
-                    }
-                    if operation == Job::Warm {
-                        live.warm_summary = None;
-                        live.warm_planned = None;
-                    }
-                    drop(live);
-                    runtime::execute(&prepared, operation, &logs, &cancel, || {
-                        let _ = notify.send(Event::Started(operation, prepared.clone()));
-                        context.request_repaint();
-                    })
-                };
-                let automatic = launches && settings.precompile && prepared.build.cache_info;
-                let shaders =
-                    prepared.build.shaders && (prepare || automatic || action == Action::Shaders);
-                let marker = if shaders {
-                    prepared.shader_marker(&root)?
-                } else {
-                    None
-                };
-                let existing = marker.as_deref().and_then(runtime::read_shader_report);
-                let mut last = None;
-                if shaders && (existing.is_none() || action == Action::Shaders) {
-                    let exit = run(Job::Shaders)?;
-                    if !exit.status.success() || exit.cancelled {
-                        return Ok(Some(exit));
-                    }
-                    if let Some((cached, Some(refused))) = logs.lock().unwrap().shader_summary
-                        && cached + refused > 0
+            let result =
+                runtime::prepare(&settings, &root, checked.as_deref()).and_then(|prepared| {
+                    let prepared = Arc::new(prepared);
+                    let run = |operation| {
+                        runtime::execute(&prepared, operation, &logs, &cancel, || {
+                            let _ = notify.send(Event::Started(operation, prepared.clone()));
+                            context.request_repaint();
+                        })
+                    };
+                    let key = prepared.shader_key(&adapter);
+                    let marker = prepared.shader_marker();
+                    let cached = std::fs::read_to_string(&marker).is_ok_and(|v| v == key);
+                    if job == Job::Launch
+                        && settings.precompile
+                        && prepared.build.shaders
+                        && !cached
                     {
-                        let report = runtime::ShaderReport {
-                            cached,
-                            refused,
-                            seconds: exit.elapsed.as_secs_f32(),
-                        };
-                        if let Some(marker) = marker {
-                            storage::atomic(&marker, toml::to_string(&report)?.as_bytes())?;
+                        let compiled = run(Job::Shaders)?;
+                        if !compiled.status.success() || compiled.cancelled {
+                            return Ok(compiled);
                         }
-                        let _ = notify.send(Event::ShadersFinished(report));
-                        context.request_repaint();
-                    } else {
-                        anyhow::bail!("runtime did not report a completed shader scan");
+                        if logs
+                            .lock()
+                            .unwrap()
+                            .shader_summary
+                            .is_some_and(|(_, refused)| refused.is_some())
+                        {
+                            storage::atomic(&marker, key.as_bytes())?;
+                        }
                     }
-                    last = Some(exit);
-                }
-                if action == Action::Warm
-                    || (prepare || automatic && last.is_some())
-                        && prepared.build.warm
-                        && prepared.has_pipeline_history()
-                {
-                    let exit = run(Job::Warm)?;
-                    if !exit.status.success() || exit.cancelled {
-                        return Ok(Some(exit));
+                    let execution = run(job)?;
+                    if job == Job::Shaders
+                        && execution.status.success()
+                        && !execution.cancelled
+                        && logs
+                            .lock()
+                            .unwrap()
+                            .shader_summary
+                            .is_some_and(|(_, refused)| refused.is_some())
+                    {
+                        storage::atomic(&marker, key.as_bytes())?;
                     }
-                    let live = logs.lock().unwrap();
-                    anyhow::ensure!(
-                        live.warm_summary.zip(live.warm_planned).is_some_and(
-                            |((attempted, _, crashed), planned)| attempted + crashed == planned
-                        ),
-                        "pipeline warming did not report all planned records"
-                    );
-                    last = Some(exit);
-                }
-                if launches {
-                    run(Job::Launch).map(Some)
-                } else if last.is_some() || prepare && existing.is_some() {
-                    Ok(last)
-                } else {
-                    anyhow::bail!("the selected runtime has no available preparation operation")
-                }
-            })();
+                    Ok(execution)
+                });
             Event::Finished(job, result)
         });
     }
@@ -728,9 +571,7 @@ impl Launcher {
                         self.apply_preset(Preset::Recommended);
                     }
                     if self.settings.runtime.as_os_str().is_empty()
-                        && let Some(runtime) = candidates
-                            .iter()
-                            .find(|path| !runtime::development_build(path, None))
+                        && let Some(runtime) = candidates.first()
                     {
                         self.settings.runtime.clone_from(runtime);
                     }
@@ -777,11 +618,12 @@ impl Launcher {
                     self.work = None;
                     match result {
                         Ok(prepared) => {
-                            if let Err(error) = self.save_settings() {
+                            if let Err(error) = self.store.save(&self.settings) {
                                 self.fail("settings", error);
                                 continue;
                             }
                             self.initial_error = None;
+                            self.first_run = false;
                             self.stage = "validated";
                             self.known_diagnostics = prepared
                                 .build
@@ -792,9 +634,6 @@ impl Launcher {
                             if self.cache.is_none() {
                                 self.refresh_cache(ctx);
                             }
-                            if self.prepared.as_ref().is_some_and(|p| p.build.cache_info) {
-                                self.verify_cache(ctx);
-                            }
                         }
                         Err(error) => {
                             self.valid = false;
@@ -804,9 +643,10 @@ impl Launcher {
                 }
                 Event::Started(job, prepared) => {
                     self.work = Some(Work::Run(job));
+                    self.prepared = Some(prepared.clone());
                     self.used = Some((job, prepared));
                     if job == Job::Launch
-                        && let Err(error) = self.save_settings()
+                        && let Err(error) = self.store.save(&self.settings)
                     {
                         self.fail("settings", error);
                     }
@@ -820,10 +660,6 @@ impl Launcher {
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                 }
-                Event::ShadersFinished(report) => {
-                    self.shader_report = Some(report);
-                    self.cache_check = Some(runtime::CacheCheck::Complete(report));
-                }
                 Event::Finished(job, result) => {
                     self.work = None;
                     if self.restored_on_exit {
@@ -831,23 +667,13 @@ impl Launcher {
                         self.restored_on_exit = false;
                     }
                     match result {
-                        Ok(None) => {}
-                        Ok(Some(exit)) => {
-                            let (exception, warmed, counts) = {
-                                let live = self.live.lock().unwrap();
-                                (live.exception, live.warm_summary, live.cache_counts)
-                            };
-                            if warmed.is_some() {
-                                self.warm_report = warmed;
-                            }
-                            if counts.is_some() {
-                                self.cache_counts = counts;
-                            }
+                        Ok(exit) => {
                             self.stage = if exit.status.success() {
                                 "exited"
                             } else {
                                 "runtime-exit"
                             };
+                            let exception = self.live.lock().unwrap().exception;
                             let actual_launch = self
                                 .used
                                 .as_ref()
@@ -860,16 +686,14 @@ impl Launcher {
                                     tr(ru, "Runtime exited with", "Код завершения runtime"),
                                     exit.status
                                 ));
-                                self.page = Page::Play;
+                                self.page = Page::Home;
                             }
-                            self.preparation_failed = self.preparing && !actual_launch && failed;
-                            if job == Job::Launch && actual_launch {
+                            if job == Job::Launch && (actual_launch || failed) {
                                 let result = storage::RunSummary {
                                     code: exit.status.code().unwrap_or(-1),
                                     seconds: exit.elapsed.as_secs_f64(),
                                     exception,
                                     failed,
-                                    cache_counts: counts,
                                 };
                                 if let Err(error) = self.store.save_run(&result) {
                                     self.fail("settings", error);
@@ -888,40 +712,11 @@ impl Launcher {
                             self.last_exit = Some(exit);
                         }
                         Err(error) => {
-                            self.preparation_failed = self.preparing
-                                && !self
-                                    .used
-                                    .as_ref()
-                                    .is_some_and(|(job, _)| *job == Job::Launch);
                             self.fail("launch", error);
-                            if !self.preparation_failed {
-                                self.page = Page::Play;
-                            }
+                            self.page = Page::Home;
                         }
                     }
-                    self.preparing = false;
                     self.refresh_cache(ctx);
-                }
-                Event::CacheVerified(result) => {
-                    self.work = None;
-                    match result {
-                        Ok(check) => {
-                            self.cache_check = Some(check);
-                            self.shader_report = match check {
-                                runtime::CacheCheck::Complete(report) => Some(report),
-                                _ => None,
-                            };
-                        }
-                        Err(error) => self.fail("cache-verify", error),
-                    }
-                }
-                Event::ProfileImported(result) => {
-                    self.work = None;
-                    match result {
-                        Ok(Some(profile)) => self.pending_profile = Some(profile),
-                        Ok(None) => {}
-                        Err(error) => self.fail("profile-import", error),
-                    }
                 }
                 Event::Cache(paths, logs, result, detail) => {
                     self.scanning = false;
@@ -948,7 +743,6 @@ impl Launcher {
                 Event::Clear(result) => {
                     self.work = None;
                     self.cache = None;
-                    self.invalidate_preparation();
                     match result {
                         Ok(()) => self.record(
                             tr(
@@ -966,32 +760,19 @@ impl Launcher {
                     self.checking_updates = false;
                     self.update_result = Some(result);
                 }
-                Event::Exported(result, kind) => {
+                Event::Export(result) => {
                     self.work = None;
                     match result {
                         Ok(true) => self.record(
-                            match kind {
-                                ExportKind::Profile => tr(
-                                    ru,
-                                    "Profile exported locally.",
-                                    "Профиль сохранён локально.",
-                                ),
-                                ExportKind::Report => tr(
-                                    ru,
-                                    "Public report exported.",
-                                    "Публичный отчёт экспортирован.",
-                                ),
-                            },
+                            tr(
+                                ru,
+                                "Public report exported.",
+                                "Публичный отчёт экспортирован.",
+                            ),
                             false,
                         ),
                         Ok(false) => {}
-                        Err(error) => self.fail(
-                            match kind {
-                                ExportKind::Profile => "profile-export",
-                                ExportKind::Report => "report",
-                            },
-                            error,
-                        ),
+                        Err(error) => self.fail("report", error),
                     }
                 }
             }
@@ -1000,21 +781,10 @@ impl Launcher {
 
     fn ready(&self) -> bool {
         self.valid
-            && (self.settings.advanced || !self.is_development_build())
             && self.preset_allowed(self.settings.preset)
             && self.work.is_none()
             && (self.gpu.as_ref().is_some_and(Result::is_ok) || self.warp())
             && std::arch::is_x86_feature_detected!("avx2")
-    }
-
-    fn is_development_build(&self) -> bool {
-        runtime::development_build(
-            &self.settings.runtime,
-            self.valid
-                .then_some(self.prepared.as_ref())
-                .flatten()
-                .map(|p| &p.build),
-        )
     }
 
     fn preset_allowed(&self, preset: Preset) -> bool {

@@ -469,6 +469,10 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const FRAMEGEN_INPUTS: u64 = after(17);
+pub(super) fn framegen_record(this: This, bytes: &[u8]) {
+    front(this).put_with(FRAMEGEN_INPUTS, &[], &[bytes]);
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -801,6 +805,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     n as u32,
                     at(w, 3 + RECORD, n),
                 );
+            }
+            FRAMEGEN_INPUTS => {
+                if w.len() * 8 == crate::resource::fg_inputs::BYTES {
+                    // The stream owns a copy of the complete descriptor.
+                    let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len()*8) };
+                    super::framegen_record_host(list, bytes);
+                }
             }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);

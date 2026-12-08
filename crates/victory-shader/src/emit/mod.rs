@@ -228,6 +228,33 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
+/// With the builder disabled, keep the probe-activation pass and answer the
+/// guest node tests as for an empty BVH. Like the builder, this is fixed for
+/// the process. Compiling it here removes the entire unsafe node read path.
+pub fn probe_rays() -> bool {
+    #[cfg(test)]
+    if let Some(value) = PROBE_RAYS_TEST.get() {
+        return value;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_PROBE_RAYS").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_RAYS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Limit the picture guard to floating-point pixel color exports. Typed
+/// image/buffer stores also carry packed integer data and must keep its bits.
+pub fn nan_guard() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// Optimization mask used without a process override.
 pub const fn default_shader_opt() -> u32 {
     bitcode::opt::DEFAULT
@@ -324,6 +351,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.extend([u8::from(probe_rays()), u8::from(nan_guard())]);
     out
 }
 
@@ -435,6 +463,22 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// of vertices with one instance per compute group, both starting at zero.
 pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
     with_program(container, emit_mesh_expansion)
+}
+
+/// Preserve scratch reservation and draw dimensions, validate in the producer's
+/// thread group and store outputs in adjacent semantic rows. Both stages must
+/// use this variant together.
+pub fn translate_mesh_group_validation(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    with_program(container, |c, native, p, st, io, res| {
+        mesh_expansion(c, native, p, st, io, res, mesh_expand::Packing::GroupValidation)
+    })
+}
+
+/// Keep the same exports and draw order with tightly packed mesh scratch.
+pub fn translate_mesh_compact(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    with_program(container, |c, native, p, st, io, res| {
+        mesh_expansion(c, native, p, st, io, res, mesh_expand::Packing::Compact)
+    })
 }
 
 fn with_program<T>(container: &[u8], run: impl FnOnce(
@@ -863,6 +907,18 @@ pub fn emit_mesh_expansion(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<MeshExpansion, ShaderError> {
+    mesh_expansion(c, native, p, st, io, res, mesh_expand::Packing::Original)
+}
+
+fn mesh_expansion(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    packing: mesh_expand::Packing,
+) -> Result<MeshExpansion, ShaderError> {
     let parts = emission_parts(c, native, p, st, io, res)?;
     if !parts.inputs.is_empty() {
         return Err(ShaderError::Unsupported {
@@ -881,7 +937,7 @@ pub fn emit_mesh_expansion(
     }) {
         return Err(ShaderError::Unsupported { offset: 0, what: "mesh expansion root UAV register in use" });
     }
-    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims)?;
+    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims, packing)?;
     let compute = host_shader(HwStage::Cs, res, lower::expand_mesh(&parts, layout)?);
     let vertex = mesh_expand::vertex_shader(layout, parts.outputs);
     Ok(MeshExpansion {
@@ -2165,20 +2221,24 @@ mod tests {
         let ps = constant_color();
         for (indices, lit) in [(TRIANGLE, true), (TRIANGLE | EDGE_FLAGS, true),
             (TRIANGLE | CULL, false), (TRIANGLE | (1 << 25), false)] {
-            let m = triangle_mesh_program(indices, 4.0, 0, emit_mesh_expansion).unwrap();
-            if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-                validator.validate(&mut m.compute.dxil.clone()).unwrap();
-                validator.validate(&mut m.vertex.dxil.clone()).unwrap();
+            for packing in [mesh_expand::Packing::Original, mesh_expand::Packing::GroupValidation, mesh_expand::Packing::Compact] {
+                let m = triangle_mesh_program(indices, 4.0, 0, |c, n, p, st, io, res| {
+                    mesh_expansion(c, n, p, st, io, res, packing)
+                }).unwrap();
+                if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                    validator.validate(&mut m.compute.dxil.clone()).unwrap();
+                    validator.validate(&mut m.vertex.dxil.clone()).unwrap();
+                }
+                assert_eq!((m.bytes_per_group, m.vertices_per_group), (768, 96));
+                let root = host.root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+                let pso = host.pipeline_with(&root, &m.vertex.dxil, &ps).unwrap();
+                let pixels = host.draw_with_expansion(&root, &pso, &Draw {
+                    roots: Vec::new(), textures: &[], samplers: &[], vertices: &[],
+                    stride: 0, size: (16, 16), mesh_groups: 1,
+                }, Some(&m)).unwrap();
+                let wanted = if lit { [1.0, 0.5, 0.25, 1.0] } else { [0.0; 4] };
+                assert!(pixels.iter().all(|&pixel| pixel == wanted), "mesh indices {indices:#x}");
             }
-            assert_eq!((m.bytes_per_group, m.vertices_per_group), (768, 96));
-            let root = host.root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
-            let pso = host.pipeline_with(&root, &m.vertex.dxil, &ps).unwrap();
-            let pixels = host.draw_with_expansion(&root, &pso, &Draw {
-                roots: Vec::new(), textures: &[], samplers: &[], vertices: &[],
-                stride: 0, size: (16, 16), mesh_groups: 1,
-            }, Some(&m)).unwrap();
-            let wanted = if lit { [1.0, 0.5, 0.25, 1.0] } else { [0.0; 4] };
-            assert!(pixels.iter().all(|&pixel| pixel == wanted), "mesh indices {indices:#x}");
         }
         eprintln!("hardware drew and culled expanded meshlets");
     }
@@ -2196,27 +2256,31 @@ mod tests {
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
         for planes in [1, 4] {
-            let m = triangle_mesh_program(TRIANGLE, 4.0, planes, emit_mesh_expansion).unwrap();
-            if let Some(v) = &mut validator {
-                v.validate(&mut m.compute.dxil.clone()).unwrap();
-                v.validate(&mut m.vertex.dxil.clone()).unwrap();
-            }
-            let root = host.root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
-            for with_gs in [false, true] {
-                let ps = clip_test_color(with_gs);
-                let gs = super::triangle_inputs_gs(&m.vertex.dxil, &ps).unwrap();
-                assert_eq!(gs.is_some(), with_gs);
-                if let (Some(v), Some(gs)) = (&mut validator, &gs) {
-                    v.validate(&mut gs.clone()).unwrap();
+            for packing in [mesh_expand::Packing::Original, mesh_expand::Packing::GroupValidation, mesh_expand::Packing::Compact] {
+                let m = triangle_mesh_program(TRIANGLE, 4.0, planes, |c, n, p, st, io, res| {
+                    mesh_expansion(c, n, p, st, io, res, packing)
+                }).unwrap();
+                if let Some(v) = &mut validator {
+                    v.validate(&mut m.compute.dxil.clone()).unwrap();
+                    v.validate(&mut m.vertex.dxil.clone()).unwrap();
                 }
-                let pso = host.pipeline_with_gs(&root, &m.vertex.dxil, gs.as_deref(), &ps).unwrap();
-                let pixels = host.draw_with_expansion(&root, &pso, &Draw {
-                    roots: Vec::new(), textures: &[], samplers: &[], vertices: &[],
-                    stride: 0, size: (16, 16), mesh_groups: 1,
-                }, Some(&m)).unwrap();
-                for (i, pixel) in pixels.into_iter().enumerate() {
-                    let visible = i % 16 >= 8 && (planes == 1 || i / 16 < 8);
-                    assert_eq!(pixel[0], f32::from(visible), "{planes} planes, GS {with_gs}, pixel {i}");
+                let root = host.root_signature_for(&[(&m.vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+                for with_gs in [false, true] {
+                    let ps = clip_test_color(with_gs);
+                    let gs = super::triangle_inputs_gs(&m.vertex.dxil, &ps).unwrap();
+                    assert_eq!(gs.is_some(), with_gs);
+                    if let (Some(v), Some(gs)) = (&mut validator, &gs) {
+                        v.validate(&mut gs.clone()).unwrap();
+                    }
+                    let pso = host.pipeline_with_gs(&root, &m.vertex.dxil, gs.as_deref(), &ps).unwrap();
+                    let pixels = host.draw_with_expansion(&root, &pso, &Draw {
+                        roots: Vec::new(), textures: &[], samplers: &[], vertices: &[],
+                        stride: 0, size: (16, 16), mesh_groups: 1,
+                    }, Some(&m)).unwrap();
+                    for (i, pixel) in pixels.into_iter().enumerate() {
+                        let visible = i % 16 >= 8 && (planes == 1 || i / 16 < 8);
+                        assert_eq!(pixel[0], f32::from(visible), "{planes} planes, GS {with_gs}, pixel {i}");
+                    }
                 }
             }
         }

@@ -37,17 +37,32 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
-/// Latest reported local VRAM budget in bytes (0 if unknown).
-static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+// Staging is system RAM, not the VRAM pool. Both allocation and sweep
+// must observe the same independent cap, even if a sweep cannot lock it.
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+static STAGING_BLOCK_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGING_IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn staging_spares(gpu_limit: usize, pressure: bool, critical: bool, headroom: Option<u64>, limited: bool) -> usize {
+    if critical || headroom.is_some_and(|b| b < 512 << 20) {
+        0
+    } else if pressure {
+        1
+    } else if limited {
+        gpu_limit.min(2)
+    } else {
+        gpu_limit.min(STAGING_KEPT)
+    }
+}
+
+pub(crate) fn staging_pool_sample() -> [u64; 2] {
+    [STAGING_BLOCK_BYTES.load(Ordering::Relaxed), STAGING_IDLE_BYTES.load(Ordering::Relaxed)]
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % on > 8 GiB cards ([`crate::host::keep_freed`]),
-/// tighter caps on <= 8 GiB cards to avoid WDDM paging spikes, else [`SPARE`].
-/// Asked once a second (or every 500 ms under VRAM pressure).
+/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    if let Some([budget, ..]) = memory {
-        LAST_BUDGET.store(budget, Ordering::Relaxed);
-    }
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
@@ -57,32 +72,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    let staging_limit = staging_spares(limit, pressure, crate::residency::critical_commit(),
+        crate::residency::headroom(), crate::residency::limited_host_ram());
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
+        STAGING_BLOCK_BYTES.store(pool.blocks() as u64 * BLOCK, Ordering::Relaxed);
+        STAGING_IDLE_BYTES.store(pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64 * BLOCK, Ordering::Relaxed);
     }
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if crate::residency::is_small_vram(budget) => {
-            let pct = u128::from(used) * 100;
-            if pct >= u128::from(budget) * 86 {
-                0
-            } else if !keep || pct >= u128::from(budget) * 82 {
-                1
-            } else if pct >= u128::from(budget) * 75 {
-                SPARE
-            } else {
-                4
-            }
-        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -114,24 +115,9 @@ pub(crate) fn on() -> bool {
 /// `indirect::tests::new_blocks_under_readers` never loses it). A block that
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
-fn ahead_override() -> Option<usize> {
-    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *OVERRIDE.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
-}
-
-fn ahead_for(override_val: Option<usize>, budget: Option<u64>) -> usize {
-    if let Some(n) = override_val {
-        return n;
-    }
-    match budget {
-        Some(b) if crate::residency::is_small_vram(b) => 4,
-        _ => 12,
-    }
-}
-
 fn ahead() -> usize {
-    let b = LAST_BUDGET.load(Ordering::Relaxed);
-    ahead_for(ahead_override(), (b != 0).then_some(b))
+    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -232,11 +218,16 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    limit: &'static AtomicUsize,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Self::with_limit(most, &SPARES)
+    }
+
+    const fn with_limit(most: usize, limit: &'static AtomicUsize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, limit }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -338,7 +329,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.limit.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -380,7 +371,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_limit(STAGING_KEPT, &STAGING_SPARES));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -639,22 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn small_vram_caps_spare_blocks_and_ripe_ahead() {
-        const MIB: u64 = 1 << 20;
-        const GIB: u64 = 1 << 30;
-        let gtx1070 = 7067 * MIB;
-        assert_eq!(spares(Some([gtx1070, 4500 * MIB, 0, 0]), true), 4);
-        assert_eq!(spares(Some([gtx1070, 5400 * MIB, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([gtx1070, 5850 * MIB, 0, 0]), true), 1);
-        assert_eq!(spares(Some([gtx1070, 6100 * MIB, 0, 0]), true), 0);
-        assert_eq!(spares(Some([gtx1070, 4500 * MIB, 0, 0]), false), 1);
-        assert_eq!(spares(Some([16 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(ahead_for(None, Some(gtx1070)), 4);
-        assert_eq!(ahead_for(None, Some(16 * GIB)), 12);
-        assert_eq!(ahead_for(Some(8), Some(gtx1070)), 8);
-    }
-
-    #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {
         let mut pool: Pool<u32> = Pool::new(2);
         let calls = std::cell::Cell::new(0);
@@ -664,6 +639,29 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn staging_limit_survives_allocation_cleanup() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(0);
+        let mut pool = Pool::with_limit(STAGING_KEPT, &LIMIT);
+        for i in 0..8 {
+            pool.add(i, 0);
+        }
+        pool.reclaim(0, 0, true);
+        let (piece, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(9)).unwrap();
+        pool.give(piece, 0);
+        pool.rested(REST);
+        assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn staging_cap_tracks_system_headroom() {
+        assert_eq!(staging_spares(64, false, false, Some(8 << 30), true), 2);
+        assert_eq!(staging_spares(64, false, false, Some(8 << 30), false), 8);
+        assert_eq!(staging_spares(64, true, false, Some(1 << 30), true), 1);
+        assert_eq!(staging_spares(64, true, false, Some(300 << 20), true), 0);
+        assert_eq!(staging_spares(64, false, true, None, true), 0);
     }
 
     #[test]

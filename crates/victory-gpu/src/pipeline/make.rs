@@ -56,14 +56,6 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
-fn skip_activate_from(val: Option<&std::ffi::OsStr>) -> bool {
-    // CS_ScreenProbes_ActivateRays initializes the probe descriptors and
-    // 128-ray buffers read by screen-space tracing and CS_ScreenProbes_Inject;
-    // skipping it leaves SSS/back-face rays uninitialized (rainbow blinds/foliage).
-    // Only skip when explicitly requested via VICTORY_ACTIVATE_RAYS=0.
-    val.is_some_and(|v| v == "0")
-}
-
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -79,8 +71,16 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate = *SKIP_ACTIVATE_RAYS
-        .get_or_init(|| skip_activate_from(std::env::var_os("VICTORY_ACTIVATE_RAYS").as_deref()));
+    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if builder {
+            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
+        }
+        if victory_shader::emit::probe_rays() {
+            return false;
+        }
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
+    });
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
@@ -665,12 +665,5 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
-    }
-
-    #[test]
-    fn activate_rays_runs_unless_explicitly_disabled() {
-        assert!(!skip_activate_from(None));
-        assert!(!skip_activate_from(Some(std::ffi::OsStr::new("1"))));
-        assert!(skip_activate_from(Some(std::ffi::OsStr::new("0"))));
     }
 }

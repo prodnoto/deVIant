@@ -64,15 +64,24 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
-    /// Its part in the host TAAU upscaler (`crate::upscale`).
-    #[cfg(windows)]
-    pub(crate) upscale: Option<crate::upscale::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     #[cfg(windows)]
     triangle_pixel: OnceLock<Result<Vec<u8>, String>>,
     #[cfg(windows)]
     expanded_mesh: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
+    #[cfg(windows)]
+    mesh_group_validation: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
+    #[cfg(windows)]
+    mesh_compact: OnceLock<Result<victory_shader::emit::MeshExpansion, String>>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshExpansionMode {
+    Original,
+    GroupValidation,
+    Compact,
 }
 
 impl std::fmt::Debug for Shader {
@@ -117,21 +126,22 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
+                hash: full.to_hex()[..16].to_owned(),
+                container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                upscale: (stage == "compute").then(|| crate::upscale::role(&hash)).flatten(),
-                hash,
-                container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 triangle_pixel: OnceLock::new(),
                 #[cfg(windows)]
                 expanded_mesh: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_group_validation: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_compact: OnceLock::new(),
             })
         })
         .clone()
@@ -160,10 +170,19 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
-    pub(crate) fn expanded_mesh(&self) -> Result<&victory_shader::emit::MeshExpansion, &str> {
-        self.expanded_mesh.get_or_init(|| {
-            victory_shader::emit::translate_mesh_expansion(&self.container).map_err(|e| e.to_string())
-        }).as_ref().map_err(String::as_str)
+    fn expanded_mesh(&self, mode: MeshExpansionMode) -> Result<&victory_shader::emit::MeshExpansion, &str> {
+        let result = match mode {
+            MeshExpansionMode::GroupValidation => self.mesh_group_validation.get_or_init(|| {
+                victory_shader::emit::translate_mesh_group_validation(&self.container).map_err(|e| e.to_string())
+            }),
+            MeshExpansionMode::Original => self.expanded_mesh.get_or_init(|| {
+                victory_shader::emit::translate_mesh_expansion(&self.container).map_err(|e| e.to_string())
+            }),
+            MeshExpansionMode::Compact => self.mesh_compact.get_or_init(|| {
+                victory_shader::emit::translate_mesh_compact(&self.container).map_err(|e| e.to_string())
+            }),
+        };
+        result.as_ref().map_err(String::as_str)
     }
 
     /// The translation, made on first use; a shader that does not

@@ -117,6 +117,21 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
+        if super::super::probe_rays() {
+            let pointer = inst.read(Reg::V(regs[0])).ok_or("an unread node pointer")?;
+            let pointer = self.i32_of(pointer)?;
+            let block = self.cur;
+            let (kind_mask, box_kind) = (self.s.m.i32(6), self.s.m.i32(4));
+            let kind = self.s.m.bin(block, Bin::And, pointer, kind_mask);
+            let is_box = self.s.m.cmp(block, pred::EQ, kind, box_kind);
+            let none = self.s.m.i32(bvh::NONE);
+            for (component, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let result = self.s.m.select(block, is_box, none, miss);
+                self.write(inst, Reg::V(dst + component as u8), result, guard);
+            }
+            return Ok(());
+        }
         let mut x = Vec::with_capacity(regs.len());
         for &r in &regs {
             let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;

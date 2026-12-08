@@ -153,6 +153,14 @@ pub(crate) fn vendor_id(device: &ID3D12Device) -> Option<u32> {
     unsafe { adapter(device).ok()?.GetDesc1().ok().map(|d| d.VendorId) }
 }
 
+/// Desktop GTX 1070 (GP104), the adapter this scheduling variant targets.
+pub(crate) fn gtx1070(device: &ID3D12Device) -> bool {
+    // SAFETY: query the live adapter by the device's LUID.
+    adapter(device).and_then(|a| unsafe { a.GetDesc1() }).is_ok_and(|d| {
+        (d.VendorId, d.DeviceId) == (0x10de, 0x1b81)
+    })
+}
+
 pub(crate) fn is_rdna(vendor: Option<u32>, lanes: Option<(u32, u32)>) -> bool {
     vendor == Some(0x1002) && lanes == Some((32, 64))
 }

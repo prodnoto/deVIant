@@ -158,7 +158,11 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        let address = host_override(module, name)
+    .unwrap_or_else(|| host::get_proc_address(module, name));
+#[cfg(windows)]
+let address = framegen_hook(module, name, address);
+return address;
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -828,4 +832,99 @@ mod tests {
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
     }
+}
+
+#[cfg(windows)]
+static FRAMEGEN_ORIGINAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn framegen_hook(
+    module: *mut c_void,
+    name: *const u8,
+    address: *mut c_void,
+) -> *mut c_void {
+    use std::sync::atomic::Ordering;
+
+    if address.is_null() {
+        return address;
+    }
+
+    let Some(path) = runtime::image_path(module as usize) else {
+        return address;
+    };
+
+    if !path.file_name().is_some_and(|n|
+        n.eq_ignore_ascii_case("amd_fidelityfx_upscaler_xbox.dll")) {
+        return address;
+    }
+
+    let ordinal = (name as usize) < 0x10000;
+
+tracing::info!(
+    ordinal,
+    address = address as usize,
+    "FRAMEGEN: FidelityFX export lookup"
+);
+
+if (ordinal && name as usize != 4)
+    || (!ordinal && unsafe {
+        CStr::from_ptr(name.cast())
+    }.to_bytes() != b"ffxDispatch")
+{
+        return address;
+    }
+
+    let previous = FRAMEGEN_ORIGINAL.compare_exchange(
+        0, address as usize,
+        Ordering::SeqCst, Ordering::SeqCst
+    );
+
+    match previous {
+        Ok(_) => tracing::info!("FRAMEGEN: dispatch hook installed"),
+        Err(p) if p != address as usize => return address,
+        _ => {}
+    }
+
+    framegen_dispatch as *const () as *mut c_void
+}
+
+#[cfg(windows)]
+extern "system" fn framegen_dispatch(
+    context: *mut c_void,
+    desc: *const c_void,
+) -> u32 {
+    use std::sync::atomic::Ordering;
+
+    type Dispatch = extern "system" fn(
+        *mut c_void, *const c_void
+    ) -> u32;
+
+    let original: Dispatch = unsafe {
+        std::mem::transmute(
+            FRAMEGEN_ORIGINAL.load(Ordering::Acquire)
+        )
+    };
+
+    let result = original(context, desc);
+
+    if result == 0 {
+        victory_gpu::resource::framegen_capture(desc);
+    }
+
+    static FG_CALLS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    let call = FG_CALLS.fetch_add(1, Ordering::Relaxed);
+
+    if call < 8 || call % 256 == 0 {
+        eprintln!(
+            "FRAMEGEN: dispatch call={} result={} desc={:p}",
+            call, result, desc
+        );
+
+        victory_gpu::resource::framegen_inspect(desc);
+    }
+
+    result
 }

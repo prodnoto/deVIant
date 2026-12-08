@@ -51,15 +51,6 @@ pub const OPTIONS: &[OptionSpec] = &[
         experimental: false,
     },
     OptionSpec {
-        name: "VICTORY_CAPTURE_FRAMES",
-        default: "off",
-        values: &[],
-        en: "Save comma-separated Present numbers in deviant-frames under Logs. Replaces frames with the same number.",
-        ru: "Снимки по номерам Present через запятую попадут в deviant-frames. Одноимённые снимки будут заменены.",
-        diagnostics: true,
-        experimental: false,
-    },
-    OptionSpec {
         name: WINDOW_LIMIT,
         default: "auto",
         values: WINDOW_LIMITS,
@@ -88,10 +79,10 @@ pub const OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         name: "VICTORY_SHADER_OPT",
-        default: "255",
-        values: &["0", "63", "127", "255"],
-        en: "Select an optimization mask. 0 disables all passes, 63 disables WIDE loads, 127 disables GUARD_BR.",
-        ru: "Маска оптимизаций. 0 отключает все проходы, 63 отключает WIDE Loads, 127 отключает GUARD_BR.",
+        default: "127",
+        values: &["0", "63", "127"],
+        en: "Select an optimization mask. 0 disables all passes, 63 disables WIDE loads.",
+        ru: "Маска оптимизаций. 0 отключает все проходы, 63 отключает WIDE Loads.",
         diagnostics: false,
         experimental: false,
     },
@@ -156,30 +147,9 @@ pub struct Build {
     pub version: Option<String>,
     pub commit: Option<String>,
     pub diagnostics: Option<bool>,
-    pub debug_assertions: Option<bool>,
     pub shaders: bool,
     pub warm: bool,
-    pub cache_info: bool,
     pub hash: String,
-}
-
-pub fn development_build(path: &Path, build: Option<&Build>) -> bool {
-    build
-        .and_then(|b| b.debug_assertions)
-        .unwrap_or_else(|| storage::runtime_folder(path) == Some("debug"))
-}
-
-pub fn build_name(path: &Path, build: Option<&Build>) -> &'static str {
-    if development_build(path, build) {
-        return "Debug — Development Only";
-    }
-    let diagnostics = build.and_then(|b| b.diagnostics);
-    match (storage::runtime_folder(path), diagnostics) {
-        (Some("diag"), Some(true) | None) => "Diag — Optimized / Diagnostics",
-        (Some("release"), Some(false) | None) => "Release — Optimized",
-        (_, Some(true)) => "Custom — Diagnostics",
-        (_, _) => "Custom runtime",
-    }
 }
 
 pub struct Prepared {
@@ -194,7 +164,7 @@ pub struct Prepared {
     pub title_bytes: u64,
     pub title_hash: Option<String>,
     pub title_build: Option<String>,
-    title_args: Vec<String>,
+    pub newer: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -258,12 +228,6 @@ impl Prepared {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.into())),
         );
-        if self.overrides.contains_key("VICTORY_CAPTURE_FRAMES") {
-            env.insert(
-                "VICTORY_CAPTURE".into(),
-                self.cwd().join("deviant-frames").into_os_string(),
-            );
-        }
         env
     }
 
@@ -283,19 +247,11 @@ impl Prepared {
     }
     pub fn args(&self, job: Job) -> Vec<OsString> {
         match job {
-            Job::Launch => {
-                let mut args = title_args(
-                    &storage::runtime_path(&self.layout.title),
-                    self.console,
-                    true,
-                );
-                let title_args = self.title_args.iter().filter(|arg| !arg.trim().is_empty());
-                if title_args.clone().next().is_some() {
-                    args.push("--".into());
-                    args.extend(title_args.map(OsString::from));
-                }
-                args
-            }
+            Job::Launch => title_args(
+                &storage::runtime_path(&self.layout.title),
+                self.console,
+                true,
+            ),
             Job::Shaders => vec![
                 "shaders".into(),
                 storage::runtime_path(&self.layout.paths.game_dir).into_os_string(),
@@ -332,7 +288,6 @@ impl Prepared {
             let _ = writeln!(text, "  $p.ArgumentList.Add({})", quote(&arg));
         }
         text.push_str(concat!(
-            "  if ($p.Environment.ContainsKey('VICTORY_CAPTURE')) { [void] [IO.Directory]::CreateDirectory($p.Environment['VICTORY_CAPTURE']) }\n",
             "  $p.RedirectStandardOutput = $true\n",
             "  $p.RedirectStandardError = $true\n",
             "  $log = [IO.Path]::Combine($p.WorkingDirectory, 'deviant-repro-' + [Guid]::NewGuid().ToString('N'))\n",
@@ -350,76 +305,37 @@ impl Prepared {
         text
     }
 
-    pub fn shader_marker(&self, root: &Path) -> Result<Option<PathBuf>> {
-        if !self.build.cache_info {
-            return Ok(None);
-        }
-        let (status, output) =
-            capture(self.command(), root, &[std::ffi::OsStr::new("cache-info")])?;
-        let key = output
-            .lines()
-            .find_map(|line| line.strip_prefix("shader_key="))
-            .filter(|value| value.len() == 64 && valid_commit(value))
-            .filter(|_| status.success())
-            .with_context(|| format!("runtime cache inspection failed ({status}): {output}"))?;
+    pub fn shader_key(&self, adapter: &str) -> String {
         let mut hasher = blake3::Hasher::new();
         for value in [
-            self.layout.paths.game_dir.as_os_str().as_encoded_bytes(),
-            self.title_hash
-                .as_deref()
-                .context("missing title identity")?
-                .as_bytes(),
+            self.build.hash.as_str(),
+            self.title_hash.as_deref().unwrap_or(""),
+            adapter,
         ] {
-            hasher.update(value);
+            hasher.update(value.as_bytes());
             hasher.update(&[0]);
         }
-        Ok(Some(self.layout.paths.cache_dir.join("shaders").join(
-            format!(".deviant-{}-{key}.toml", hasher.finalize().to_hex()),
-        )))
-    }
-
-    pub fn check_shader_cache(&self, root: &Path) -> Result<CacheCheck> {
-        let Some(marker) = self.shader_marker(root)? else {
-            return Ok(CacheCheck::Unavailable);
-        };
-        if let Some(report) = read_shader_report(&marker) {
-            return Ok(CacheCheck::Complete(report));
+        for (key, value) in &self.overrides {
+            if matches!(
+                key.as_str(),
+                "VICTORY_D3D12_WARP"
+                    | "VICTORY_WAVE_WIDE"
+                    | "VICTORY_SHADER_OPT"
+                    | "VICTORY_RDNA_FLOAT"
+                    | "VICTORY_MESH_EXPANSION"
+            ) {
+                hasher.update(format!("{key}={value}\n").as_bytes());
+            }
         }
-        let marker_name = marker.file_name().unwrap().to_string_lossy();
-        let package = marker_name.rsplit_once('-').unwrap().0;
-        let different = std::fs::read_dir(marker.parent().unwrap()).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.split_at_checked(package.len())
-                    .is_some_and(|(prefix, suffix)| {
-                        prefix == package
-                            && suffix.starts_with('-')
-                            && suffix.ends_with(".toml")
-                            && name != marker_name
-                    })
-            })
-        });
-        Ok(if different {
-            CacheCheck::Different
-        } else {
-            CacheCheck::Missing
-        })
+        hasher.finalize().to_hex().to_string()
     }
 
-    pub fn has_pipeline_history(&self) -> bool {
-        let dir = self.layout.paths.cache_dir.join("pipelines");
-        [
-            "known-shaders.bin",
-            "known-pipelines.bin",
-            "early-pipelines.txt",
-        ]
-        .iter()
-        .all(|file| {
-            dir.join(file)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
-        })
+    pub fn shader_marker(&self) -> PathBuf {
+        self.layout
+            .paths
+            .cache_dir
+            .join("shaders")
+            .join(".deviant-precompiled")
     }
 
     pub fn same_revision(&self, launcher_commit: Option<&str>) -> bool {
@@ -509,10 +425,7 @@ pub fn prepare(settings: &Settings, root: &Path, previous: Option<&Prepared>) ->
         let mut build = Build {
             version: Some(version.to_string()),
             shaders: supports("shaders"),
-            warm: supports("warm")
-                && cli(&["warm", "--help"])
-                    .is_ok_and(|(status, help)| status.success() && help.contains("--used")),
-            cache_info: supports("cache-info"),
+            warm: supports("warm"),
             ..Build::default()
         };
         if supports("build-info") {
@@ -522,7 +435,6 @@ pub fn prepare(settings: &Settings, root: &Path, previous: Option<&Prepared>) ->
                 match key {
                     "commit" if valid_commit(value) => build.commit = Some(value.to_owned()),
                     "diagnostics" => build.diagnostics = value.parse().ok(),
-                    "debug_assertions" => build.debug_assertions = value.parse().ok(),
                     _ => {}
                 }
             }
@@ -544,11 +456,12 @@ pub fn prepare(settings: &Settings, root: &Path, previous: Option<&Prepared>) ->
         data_dir: storage::runtime_path(&layout.paths.data_dir),
     };
     let config = storage::write_runtime_config(root, &child_paths)?;
-    ensure!(
-        settings.title_args.iter().map(String::len).sum::<usize>() <= 8192
-            && !settings.title_args.iter().any(|arg| arg.contains('\0')),
-        "invalid title arguments"
-    );
+    let newer = storage::find_runtimes().into_iter().find(|other| {
+        other
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t > file_stamp.1)
+    });
     let mut overrides = BTreeMap::new();
     for (name, value) in &settings.overrides {
         let spec = OPTIONS
@@ -556,15 +469,10 @@ pub fn prepare(settings: &Settings, root: &Path, previous: Option<&Prepared>) ->
             .find(|spec| spec.name == name)
             .context("unknown runtime override in launcher.toml")?;
         ensure!(
-            match name.as_str() {
-                "VICTORY_KEYS" => valid_scripted_keys(value),
-                "VICTORY_CAPTURE_FRAMES" =>
-                    !value.is_empty()
-                        && value.len() <= 1024
-                        && value
-                            .split(',')
-                            .all(|frame| frame.trim().parse::<u64>().is_ok()),
-                _ => spec.values.contains(&value.as_str()),
+            if name == "VICTORY_KEYS" {
+                valid_scripted_keys(value)
+            } else {
+                spec.values.contains(&value.as_str())
             },
             "unsupported value for {name}"
         );
@@ -588,7 +496,7 @@ pub fn prepare(settings: &Settings, root: &Path, previous: Option<&Prepared>) ->
         layout,
         config,
         overrides,
-        title_args: settings.title_args.clone(),
+        newer,
         title_stamp,
         title_bytes,
         title_hash: None,
@@ -691,39 +599,6 @@ pub struct Live {
     pub progress: Option<(u64, u64)>,
     pub shader_summary: Option<(u64, Option<u64>)>,
     pub warm_summary: Option<(u64, u64, u64)>,
-    pub warm_planned: Option<u64>,
-    pub cache_counts: Option<(u64, u64)>,
-}
-
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
-pub struct ShaderReport {
-    pub cached: u64,
-    pub refused: u64,
-    pub seconds: f32,
-}
-
-#[derive(Clone, Copy)]
-pub enum CacheCheck {
-    Unavailable,
-    Missing,
-    Different,
-    Complete(ShaderReport),
-}
-
-pub fn read_shader_report(marker: &Path) -> Option<ShaderReport> {
-    let report: ShaderReport = toml::from_str(&std::fs::read_to_string(marker).ok()?).ok()?;
-    // shortcut: the ledger is a completed scan, full integrity requires a fresh runtime scan.
-    let has_entries = std::fs::read_dir(marker.parent()?)
-        .ok()?
-        .flatten()
-        .any(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry.file_name().to_str().is_some_and(|name| {
-                    name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                && std::fs::read_dir(entry.path()).is_ok_and(|mut dir| dir.next().is_some())
-        });
-    (report.cached > 0 && has_entries).then_some(report)
 }
 
 pub type Logs = Arc<Mutex<Live>>;
@@ -778,9 +653,6 @@ fn stream(pipe: impl Read, file: &Mutex<DiskLog>, log: &Logs, prefix: &str) {
         if let Some(code) = exception_code(&clean) {
             live.exception = Some(code);
         }
-        if let Some((hits, misses)) = cache_counts(&clean) {
-            live.cache_counts = Some((hits, misses));
-        }
         if let Some((count, tail)) = clean.split_once(" shaders in the cache,")
             && let Ok(count) = count.parse()
         {
@@ -807,12 +679,6 @@ fn stream(pipe: impl Read, file: &Mutex<DiskLog>, log: &Logs, prefix: &str) {
             )
         {
             live.warm_summary = Some((made, refused, crashed));
-        }
-        if clean.contains(" pipelines known, ")
-            && let Some((_, plan)) = clean.rsplit_once("; ")
-            && let Some((count, _)) = plan.split_once(" to make, ")
-        {
-            live.warm_planned = count.parse().ok();
         }
         let mut words = clean.split_whitespace();
         if let (Some(n), Some("of"), Some(total)) = (words.next(), words.next(), words.next())
@@ -861,15 +727,6 @@ fn exception_code(line: &str) -> Option<u32> {
         .split_whitespace()
         .next()?;
     u32::from_str_radix(code, 16).ok()
-}
-
-fn cache_counts(line: &str) -> Option<(u64, u64)> {
-    let (_, counts) = line.split_once("shaders from the cache and translated so far hits=")?;
-    let (hits, misses) = counts.split_once(" misses=")?;
-    Some((
-        hits.parse().ok()?,
-        misses.split_whitespace().next()?.parse().ok()?,
-    ))
 }
 
 fn push_line(log: &mut Live, line: String) {
@@ -926,19 +783,14 @@ pub fn execute(
         stamp(&prepared.executable)? == prepared.stamp,
         "victory.exe changed; validate the rebuilt runtime"
     );
+    let _operation_lock = storage::operation_lock(&prepared.layout.paths.cache_dir)?;
+    let _game_lock = (job == Job::Launch)
+        .then(crate::platform::game_lock)
+        .transpose()?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "operation cancelled before it started"
     );
-    if job == Job::Launch && prepared.overrides.contains_key("VICTORY_CAPTURE_FRAMES") {
-        let dir = prepared.layout.logs.join("deviant-frames");
-        victory_core::ensure_outside_repo(&dir)?;
-        std::fs::create_dir_all(&dir)?;
-        ensure!(
-            dir.canonicalize()?.starts_with(&prepared.layout.logs),
-            "frame output must stay under the log directory"
-        );
-    }
     let (log_file, _) = tempfile::Builder::new()
         .prefix(&format!("deviant-{}-", job.name()))
         .suffix(".log")
@@ -992,7 +844,6 @@ pub fn execute(
         Ok(child.wait()?)
     })?;
     let disk = file.into_inner().unwrap();
-    logs.lock().unwrap().running_pid = None;
     Ok(Execution {
         status,
         elapsed: started.elapsed(),
@@ -1074,35 +925,6 @@ mod tests {
         assert_eq!(
             exception_code("VIctory: first-chance exception 0x80000003 at private"),
             None
-        );
-    }
-
-    #[test]
-    fn parses_runtime_cache_statistics_with_optional_log_context() {
-        assert_eq!(
-            cache_counts("INFO: shaders from the cache and translated so far hits=1935 misses=0"),
-            Some((1935, 0))
-        );
-        assert_eq!(cache_counts("hits=1935 misses=0"), None);
-    }
-
-    #[test]
-    fn debug_build_metadata_takes_precedence_over_the_directory() {
-        let build = Build {
-            debug_assertions: Some(true),
-            ..Build::default()
-        };
-        assert!(development_build(
-            Path::new("target/release/victory.exe"),
-            Some(&build)
-        ));
-        assert!(development_build(
-            Path::new("target/debug/victory.exe"),
-            None
-        ));
-        assert_eq!(
-            build_name(Path::new("target/diag/victory.exe"), None),
-            "Diag — Optimized / Diagnostics"
         );
     }
 

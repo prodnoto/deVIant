@@ -1,0 +1,39 @@
+DEVIANT F1 MENU PORT - first experimental implementation
+Source: your deVIant-FG-current.zip; Larp commit deb2a0d897fe838e30e2f6f76fe559ed3502243e.
+Larp upstream: https://github.com/gamingwithhomie/larp
+The ASCII bitmap font is adapted from crates/larp-gpu/src/overlay/font.rs.
+The panel is inspired by Larp's overlay design and the existing deVIant diagnostic panel.
+GPL-3.0-or-later; Larp GPL license included. Preserve upstream attribution.
+Other modified code remains part of your GPL-3.0-or-later deVIant tree.
+
+INSTALL: extract entire package, run Install-F1.ps1 in PowerShell.
+It verifies the exact three original source files, copies the full local workspace,
+installs patched files only into C:\Games\deVIant-F1-src, and builds target\f1menu.
+No game binary, original source, or original persistent save is changed.
+Do not rerun installer over an existing destination; if compilation fails, send error.
+
+PLAY: Play-F1.ps1 uses the existing MemoryPerf trial seed and lab, with FG OFF
+and Mesh Compact OFF initially. Settings save to:
+C:\Games\deVIant-FrameGen-Test\f1-settings.ini
+Saved settings apply when the game is closed and Play-F1.ps1 is run again.
+F1 toggles settings, Esc closes, arrow keys select/change, Enter saves or closes.
+F3 toggles native FPS/VRAM/RAM stats in the normal release build.
+Only keyboard menu controls; gameinput receives neutral pad and keyboard
+while the menu is open or until navigation keys are released after closing.
+The game does not pause. Hold F1 briefly if a keypress is missed at low FPS.
+
+Scope: four pages, experimental FG request and debug toggle, experimental
+Mesh Compact toggle, measured native presentation FPS, real memory budgets,
+and current swap chain size. FG state indicates sampled preparation state,
+NOT generated frames displayed. No fabricated generated FPS.
+Supports SDR RGBA8/BGRA8 output. No automatic game restart or title-specific
+graphics controls yet. Uses a cached immutable upload buffer updated only on
+content changes, and retains it through each referencing command list.
+If FG is enabled the menu can be interpolated by the existing AMD swap chain.
+The existing FSR implementation is NOT repaired by this patch. Keep it off
+for the initial menu test. Saves are trial copies, not persistent gameplay saves.
+
+Validation: exact patch anchors checked against both source archive paths;
+source code NOT compiled or run on Windows. The uploaded archive is not the
+full workspace (xtask is omitted), and no Windows GPU test is available here.
+Compile in your existing environment; send compiler errors if any.

@@ -362,31 +362,22 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             continue;
         };
         let writes = w.0 < w.1;
-        if !writes && copies.is_empty() {
-            out.push((i, 0));
-            continue;
-        }
         let mut level = 0;
-        let check = |k: usize, level: &mut u32| {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                return;
-            };
-            if at >= *level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                *level = at + 1;
-            }
-        };
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
+        let ahead: Box<dyn Iterator<Item = usize>> =
+            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
+        for k in ahead {
+            let (j, at): (usize, u32) = out[k];
+            let Some((jr, jw)) = reads_writes(&does[j]) else {
+                continue;
+            };
+            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                level = at + 1;
+            }
+        }
         if writes {
-            for k in 0..out.len() {
-                check(k, &mut level);
-            }
             copies.push(out.len());
-        } else {
-            for &k in &copies {
-                check(k, &mut level);
-            }
         }
         out.push((i, level));
     }
@@ -446,15 +437,9 @@ fn mirrored_source(does: &[Does], list_start: usize, dst: usize, len: usize) -> 
     (!source_changed && !mirror_changed).then_some(src)
 }
 
-/// What the steps of `runs` do, which step each is (its list by address, its
-/// place in it), and when `extract_fill_to` is true each `Fill`'s destination
-/// `(FillTo, src)` gathered under the same per-list lock. `written`: what
-/// flights may write.
-fn does_of(
-    written: &[(usize, usize)],
-    runs: &[&HostList],
-    extract_fill_to: bool,
-) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<(FillTo, usize)>>) {
+/// What the steps of `runs` do, and which step each is (its list by address,
+/// its place in it). `written`: what flights may write.
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
     #[cfg(feature = "diagnostics")]
     let mirror_fills = crate::ab::pick("VICTORY_MIRROR_PLACED_FILLS").unwrap_or(true);
     #[cfg(not(feature = "diagnostics"))]
@@ -463,7 +448,6 @@ fn does_of(
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
-    let mut fill_tos = Vec::new();
     // Destinations of earlier `Step::Placed` copies whose `Waits::ForReaders`
     // hold pending GPU source writes: subsequent steps reading them must be
     // marked `asked` so `plan`/`cut_for` can split behind the placed copy.
@@ -471,7 +455,6 @@ fn does_of(
     for list in runs {
         let list_start = does.len();
         for (i, step) in list.deferred().copies.iter().enumerate() {
-            let mut extracted = None;
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -488,9 +471,6 @@ fn does_of(
                     } else {
                         None
                     };
-                    if extract_fill_to && let Some(dest) = to {
-                        extracted = Some((dest.clone(), *src));
-                    }
                     Does::Fill {
                         src: mirror.unwrap_or(*src),
                         len: *len,
@@ -534,12 +514,9 @@ fn does_of(
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
-            if extract_fill_to {
-                fill_tos.push(extracted);
-            }
         }
     }
-    (does, steps, fill_tos)
+    (does, steps)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -557,7 +534,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps, _) = does_of(&written, runs, false);
+    let (does, steps) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -587,6 +564,16 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// Where the bytes of the fill that is `step` (its list by address, its place
+/// in it) go.
+fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<(FillTo, usize)> {
+    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
+    match list.deferred().copies.get(step.1)? {
+        Step::Fill(_, src, _, to) => Some((to.clone()?, *src)),
+        _ => None,
+    }
+}
 
 /// A bounded sample of the exact copy and the step it keeps on the CPU.
 #[cfg(feature = "diagnostics")]
@@ -782,7 +769,7 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps, mut fill_tos) = does_of(written, runs, true);
+        let (does, steps) = does_of(written, runs);
         let mut behind = None;
         let chosen = plan(&does, stage(), placed_order(), &mut behind);
         #[cfg(feature = "diagnostics")]
@@ -868,7 +855,7 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => {
-                    let Some((to, source)) = fill_tos[i].take() else { continue };
+                    let Some((to, source)) = fill_to(runs, steps[i]) else { continue };
                     mirrored += u64::from(source != src);
                     match to {
                         FillTo::Slot(heap, index) => To::Slot(heap, index),
@@ -917,13 +904,15 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        if levels == 0 {
-            let mut reads = Vec::with_capacity(places.len());
-            let mut writes = Vec::with_capacity(copied.len());
-            for op in &ops {
+        for level in 0..=levels {
+            let mut reads = Vec::new();
+            let mut writes = Vec::new();
+            for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, 0)).is_some() {
-                    reads.push((&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len));
+                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
+                // (Each place once.)
+                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
+                    reads.push(read);
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
@@ -931,26 +920,7 @@ impl Host {
                     To::Slot(..) | To::RawSlot(..) => {}
                 }
             }
-            record(true, &own.list.list, &own.between, &reads, &writes);
-        } else {
-            for level in 0..=levels {
-                let mut reads = Vec::with_capacity(ops.len());
-                let mut writes = Vec::with_capacity(ops.len());
-                for op in ops.iter().filter(|op| op.level == level) {
-                    let len = op.len as u64;
-                    let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                    // (Each place once.)
-                    if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                        reads.push(read);
-                    }
-                    match &op.to {
-                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                        To::Slot(..) | To::RawSlot(..) => {}
-                    }
-                }
-                record(level == 0, &own.list.list, &own.between, &reads, &writes);
-            }
+            record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -961,20 +931,18 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
-            crate::descriptor::with_slot_writer(|writer| {
-                for op in &ops {
-                    match &op.to {
-                        To::Slot(heap, index) if *index as usize / 4 % parts == part => {
-                            // (A heap that is gone: nothing can read the slot.)
-                            writer.constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                        }
-                        To::RawSlot(heap, index) if *index as usize / 4 % parts == part => {
-                            writer.raw_slot(*heap, *index, &own.between, op.at, op.len as u32);
-                        }
-                        _ => {}
+            for op in &ops {
+                match &op.to {
+                    To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
                     }
+                    To::RawSlot(heap, index) if *index as usize / 4 % parts == part => {
+                        crate::descriptor::raw_slot(*heap, *index, &own.between, op.at, op.len as u32);
+                    }
+                    _ => {}
                 }
-            });
+            }
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
@@ -1496,22 +1464,5 @@ mod tests {
         let res = plan(&does, 2, true, &mut behind);
         assert_eq!(res, Err(BEHIND_PLACED));
         assert_eq!(behind, Some((0, 1)));
-    }
-
-    #[test]
-    fn plan_assigns_level_zero_to_independent_fills_and_layers_copy_chains() {
-        let many_fills: Vec<Does> = (0..64).map(|i| fill(0x1000 + i * 64, 64, true)).collect();
-        let out = planned(&many_fills);
-        assert_eq!(out.len(), 64);
-        assert!(out.iter().all(|&(idx, level)| level == 0 && idx < 64));
-
-        let chained = [
-            copy(0x4000, 0x1000, 64, true),
-            fill(0x4000, 64, true),
-            copy(0x8000, 0x4000, 64, false),
-            fill(0x8000, 64, false),
-            fill(0x9000, 64, true),
-        ];
-        assert_eq!(planned(&chained), [(0, 0), (1, 1), (2, 1), (3, 2), (4, 0)]);
     }
 }

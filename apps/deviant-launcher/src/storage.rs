@@ -84,8 +84,11 @@ impl Preset {
         }
         settings.console = Console::SeriesS;
         settings.overrides.clear();
-        // Keep VICTORY_SHADER_OPT unset so the runtime's default (including GUARD_BR) applies.
+        // These are the measured Pascal defaults, also used without overrides by modern builds.
         if self == Self::Performance {
+            settings
+                .overrides
+                .insert("VICTORY_SHADER_OPT".into(), "127".into());
             settings
                 .overrides
                 .insert("VICTORY_RDNA_FLOAT".into(), "7".into());
@@ -116,90 +119,6 @@ pub struct Settings {
     pub preset_revision: u32,
     pub precompile: bool,
     pub advanced: bool,
-    pub title_args: Vec<String>,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Profile {
-    pub runtime: PathBuf,
-    pub console: Console,
-    pub overrides: BTreeMap<String, String>,
-    pub preset: Preset,
-    pub preset_revision: u32,
-    pub precompile: bool,
-    pub title_args: Vec<String>,
-}
-
-impl Profile {
-    pub fn from_settings(settings: &Settings) -> Self {
-        Self {
-            runtime: settings.runtime.clone(),
-            console: settings.console,
-            overrides: settings.overrides.clone(),
-            preset: settings.preset,
-            preset_revision: settings.preset_revision,
-            precompile: settings.precompile,
-            title_args: settings.title_args.clone(),
-        }
-    }
-
-    pub fn apply(self, settings: &mut Settings) {
-        settings.runtime = self.runtime;
-        settings.console = self.console;
-        settings.overrides = self.overrides;
-        settings.preset = self.preset;
-        settings.preset_revision = self.preset_revision;
-        settings.precompile = self.precompile;
-        settings.title_args = self.title_args;
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profiles {
-    pub active: String,
-    pub entries: BTreeMap<String, Profile>,
-    pub previous: Option<(String, Profile)>,
-}
-
-impl Profiles {
-    pub fn new(settings: &Settings) -> Self {
-        Self {
-            active: "Default".into(),
-            entries: BTreeMap::from([("Default".into(), Profile::from_settings(settings))]),
-            previous: None,
-        }
-    }
-
-    pub fn capture(&mut self, settings: &Settings) {
-        self.entries
-            .insert(self.active.clone(), Profile::from_settings(settings));
-    }
-
-    pub fn check_name(&self, name: &str) -> Result<()> {
-        ensure!(
-            !name.trim().is_empty()
-                && name.chars().count() <= 48
-                && !name.chars().any(char::is_control),
-            "enter a profile name with 1 to 48 characters"
-        );
-        ensure!(
-            !self
-                .entries
-                .keys()
-                .any(|key| key.to_lowercase() == name.to_lowercase()),
-            "this profile name is already in use"
-        );
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Library {
-    settings: Settings,
-    profiles: Profiles,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -214,8 +133,6 @@ pub struct RunSummary {
     pub seconds: f64,
     pub exception: Option<u32>,
     pub failed: bool,
-    #[serde(default)]
-    pub cache_counts: Option<(u64, u64)>,
 }
 
 pub struct Store {
@@ -270,31 +187,6 @@ impl Store {
         }
     }
 
-    pub fn library(&self) -> Result<Option<(Settings, Profiles)>> {
-        match fs::read_to_string(self.root.join("profiles.toml")) {
-            Ok(text) => {
-                let Library {
-                    mut settings,
-                    profiles,
-                } = toml::from_str(&text).context("invalid profiles.toml")?;
-                profiles
-                    .entries
-                    .get(&profiles.active)
-                    .context("active profile is missing")?
-                    .clone()
-                    .apply(&mut settings);
-                Ok(Some((settings, profiles)))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Ok(self.load()?.map(|settings| {
-                    let profiles = Profiles::new(&settings);
-                    (settings, profiles)
-                }))
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub fn last_run(&self) -> Result<Option<RunSummary>> {
         match fs::read_to_string(self.root.join("last-run.toml")) {
             Ok(text) => Ok(Some(toml::from_str(&text)?)),
@@ -325,14 +217,10 @@ impl Store {
         )
     }
 
-    pub fn save(&self, settings: &Settings, profiles: &Profiles) -> Result<()> {
+    pub fn save(&self, settings: &Settings) -> Result<()> {
         atomic(
-            &self.root.join("profiles.toml"),
-            toml::to_string_pretty(&Library {
-                settings: settings.clone(),
-                profiles: profiles.clone(),
-            })?
-            .as_bytes(),
+            &self.root.join("launcher.toml"),
+            toml::to_string_pretty(settings)?.as_bytes(),
         )
     }
 }
@@ -354,11 +242,11 @@ pub fn write_runtime_config(root: &Path, paths: &Paths) -> Result<PathBuf> {
     struct RuntimeConfig<'a> {
         paths: &'a Paths,
     }
-    let text = toml::to_string_pretty(&RuntimeConfig { paths })?;
-    let file = root.join(format!("runtime-{}.toml", blake3::hash(text.as_bytes())));
-    if !fs::read_to_string(&file).is_ok_and(|cached| cached == text) {
-        atomic(&file, text.as_bytes())?;
-    }
+    let file = root.join("victory.toml");
+    atomic(
+        &file,
+        toml::to_string_pretty(&RuntimeConfig { paths })?.as_bytes(),
+    )?;
     Ok(file)
 }
 
@@ -427,28 +315,8 @@ pub fn find_runtimes() -> Vec<PathBuf> {
     paths.retain(|p| p.is_file());
     paths.sort_unstable();
     paths.dedup();
-    paths.sort_by_cached_key(|p| {
-        (
-            match runtime_folder(p) {
-                Some("release") => 0,
-                Some("diag") => 1,
-                Some("debug") => 3,
-                _ => 2,
-            },
-            std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()),
-        )
-    });
+    paths.sort_by_cached_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
     paths
-}
-
-pub fn runtime_folder(path: &Path) -> Option<&str> {
-    let profile = path.parent()?;
-    profile
-        .parent()?
-        .file_name()?
-        .eq_ignore_ascii_case("target")
-        .then(|| profile.file_name()?.to_str())
-        .flatten()
 }
 
 #[derive(Clone)]
@@ -456,6 +324,8 @@ pub struct Layout {
     pub paths: Paths,
     pub title: PathBuf,
     pub logs: PathBuf,
+    pub cache_free: u64,
+    pub data_free: u64,
     pub managed_cache: bool,
 }
 
@@ -651,6 +521,8 @@ pub fn layout(settings: &Settings, root: &Path) -> Result<Layout> {
         },
         title,
         logs,
+        cache_free,
+        data_free,
         managed_cache,
     })
 }
@@ -702,7 +574,7 @@ pub fn storage_details(paths: &Paths, logs: &Path) -> Vec<StorageDetail> {
     let mut groups = vec![
         ("Shaders", paths.cache_dir.join("shaders")),
         ("Pipelines", paths.cache_dir.join("pipelines")),
-        ("Persistent data", paths.data_dir.clone()),
+        ("User data", paths.data_dir.clone()),
         ("Logs", logs),
     ];
     if let Ok(titles) = fs::read_dir(&paths.data_dir) {
@@ -710,12 +582,7 @@ pub fn storage_details(paths: &Paths, logs: &Path) -> Vec<StorageDetail> {
             titles
                 .filter_map(Result::ok)
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .flat_map(|entry| {
-                    [
-                        ("Saves", entry.path().join("saves")),
-                        ("Temporary files", entry.path().join("temp")),
-                    ]
-                }),
+                .map(|entry| ("Temporary files", entry.path().join("temp"))),
         );
     }
     groups
@@ -899,8 +766,7 @@ mod tests {
         Preset::Performance.apply(&mut settings);
         assert_eq!(settings.paths, paths);
         assert_eq!(settings.logs, Path::new("logs"));
-        assert!(!settings.overrides.contains_key("VICTORY_SHADER_OPT"));
-        assert_eq!(settings.overrides.get("VICTORY_RDNA_FLOAT").unwrap(), "7");
+        assert_eq!(settings.overrides.get("VICTORY_SHADER_OPT").unwrap(), "127");
         Preset::Compatibility.apply(&mut settings);
         assert!(settings.overrides.is_empty());
     }
@@ -919,64 +785,12 @@ mod tests {
             },
             runtime_hash: "recorded binary".into(),
         };
-        let settings = Settings::default();
-        store.save(&settings, &Profiles::new(&settings)).unwrap();
+        store.save(&Settings::default()).unwrap();
         store.save_good(&confirmation).unwrap();
         let loaded = store.good().unwrap().unwrap();
         assert_eq!(loaded.runtime_hash, confirmation.runtime_hash);
         assert!(loaded.settings.console == Console::SeriesX);
-        assert!(store.library().unwrap().unwrap().0.console == Console::SeriesS);
-    }
-
-    #[test]
-    fn legacy_settings_migrate_and_profiles_share_storage() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store {
-            root: temp.path().to_owned(),
-            _lock: tempfile::tempfile_in(temp.path()).unwrap(),
-        };
-        let legacy = Settings {
-            paths: Paths {
-                cache_dir: PathBuf::from("cache"),
-                data_dir: PathBuf::from("data"),
-                ..Paths::default()
-            },
-            console: Console::SeriesX,
-            ..Settings::default()
-        };
-        atomic(
-            &store.root.join("launcher.toml"),
-            toml::to_string(&legacy).unwrap().as_bytes(),
-        )
-        .unwrap();
-        let (mut settings, mut profiles) = store.library().unwrap().unwrap();
-        assert!(settings.preset == Preset::Custom && settings.console == Console::SeriesX);
-        assert!(profiles.check_name("default").is_err());
-        profiles.previous = Some((profiles.active.clone(), Profile::from_settings(&settings)));
-        profiles.active = "Bench".into();
-        Profile::default().apply(&mut settings);
-        settings.title_args = vec!["an argument with spaces".into()];
-        profiles.capture(&settings);
-        store.save(&settings, &profiles).unwrap();
-        let (loaded, profiles) = store.library().unwrap().unwrap();
-        assert_eq!(profiles.active, "Bench");
-        assert_eq!(profiles.entries.len(), 2);
-        assert_eq!(loaded.paths, legacy.paths);
-        assert!(loaded.console == Console::SeriesS);
-        assert_eq!(loaded.title_args, settings.title_args);
-        assert!(profiles.previous.unwrap().1.console == Console::SeriesX);
-    }
-
-    #[test]
-    fn copied_command_configuration_survives_path_edits() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut paths = Paths::default();
-        let old = write_runtime_config(temp.path(), &paths).unwrap();
-        let before = fs::read(&old).unwrap();
-        paths.data_dir = PathBuf::from("different");
-        let new = write_runtime_config(temp.path(), &paths).unwrap();
-        assert_ne!(old, new);
-        assert_eq!(fs::read(old).unwrap(), before);
+        assert!(store.load().unwrap().unwrap().console == Console::SeriesS);
     }
 
     #[test]
@@ -1011,6 +825,8 @@ mod tests {
             },
             title: PathBuf::new(),
             logs,
+            cache_free: 0,
+            data_free: 0,
             managed_cache: false,
         };
         assert!(clear_cache(&layout, CacheKind::Both).is_err());

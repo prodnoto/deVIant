@@ -239,8 +239,6 @@ pub enum Dialog {
     Directory,
     Executable,
     Report,
-    Profile,
-    SaveProfile,
 }
 
 pub fn pick(kind: Dialog, owner: isize) -> Result<Option<PathBuf>> {
@@ -256,7 +254,7 @@ pub fn pick(kind: Dialog, owner: isize) -> Result<Option<PathBuf>> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
         let _apartment = Apartment;
         let dialog: IFileDialog = CoCreateInstance(
-            if matches!(kind, Dialog::Report | Dialog::SaveProfile) {
+            if matches!(kind, Dialog::Report) {
                 &FileSaveDialog
             } else {
                 &FileOpenDialog
@@ -267,18 +265,11 @@ pub fn pick(kind: Dialog, owner: isize) -> Result<Option<PathBuf>> {
         let common = FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
         match kind {
             Dialog::Directory => dialog.SetOptions(common | FOS_PICKFOLDERS)?,
-            Dialog::Executable | Dialog::Profile => {
-                dialog.SetOptions(common | FOS_FILEMUSTEXIST)?
-            }
+            Dialog::Executable => dialog.SetOptions(common | FOS_FILEMUSTEXIST)?,
             Dialog::Report => {
                 dialog.SetOptions(common | FOS_OVERWRITEPROMPT)?;
                 dialog.SetFileName(w!("deviant-diagnostics.txt"))?;
                 dialog.SetDefaultExtension(w!("txt"))?;
-            }
-            Dialog::SaveProfile => {
-                dialog.SetOptions(common | FOS_OVERWRITEPROMPT)?;
-                dialog.SetFileName(w!("deviant-profile.toml"))?;
-                dialog.SetDefaultExtension(w!("toml"))?;
             }
         }
         let owner = (owner != 0).then_some(windows::Win32::Foundation::HWND(owner as *mut c_void));

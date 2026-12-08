@@ -31,6 +31,8 @@ mod faultbook;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
+#[cfg(windows)]
+mod descriptor_survey;
 pub mod device;
 #[cfg(windows)]
 mod draw;
@@ -41,6 +43,11 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod host;
+
+#[cfg(windows)]
+pub fn settings_menu_captures_input() -> bool {
+    host::settings_menu::captures_input()
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -64,6 +71,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod memory_perf;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -92,21 +101,12 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
-mod upscale;
-#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
-
-/// Translation identity for the same initialized host used by precompile and run.
-#[cfg(windows)]
-pub fn shader_cache_identity() -> Option<[u8; 32]> {
-    host::host()?;
-    Some(shader_cache::translation())
-}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

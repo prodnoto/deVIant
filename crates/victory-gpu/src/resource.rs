@@ -1760,43 +1760,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
-    if let Some([budget, used, ..]) = memory
-        && crate::residency::is_vram_critical(budget, used)
-    {
-        return false;
-    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept(Some(budget))
-                < budget / 100 * room_percent_for(budget)
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+                < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
 }
 
-#[cfg(any(windows, test))]
-fn targets_room_reserve_bytes(budget: Option<u64>, explicit_mb: Option<u64>) -> u64 {
-    if let Some(mb) = explicit_mb {
-        return mb.min(8192) << 20;
-    }
-    if budget.is_some_and(crate::residency::is_small_vram) {
-        1536 << 20
-    } else {
-        3072 << 20
-    }
-}
-
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (default `1,536` MiB on
-/// `<= 8 GiB` cards matching Series S render-target footprint, `3,072` MiB
-/// on larger cards; `0`: none) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
+/// before) less what such copies hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1811,15 +1791,15 @@ fn targets_room_reserve_bytes(budget: Option<u64>, explicit_mb: Option<u64>) -> 
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept(budget: Option<u64>) -> u64 {
+pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    static EXPLICIT_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let explicit_mb = *EXPLICIT_MB.get_or_init(|| {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
-    let most = targets_room_reserve_bytes(budget, explicit_mb);
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
@@ -1851,22 +1831,14 @@ pub(crate) fn room_lately() -> bool {
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
-fn room_percent() -> Option<u64> {
-    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+fn room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|percent| percent.clamp(50, 97))
+            .map_or(90, |percent| percent.clamp(50, 97))
     })
-}
-
-#[cfg(windows)]
-fn room_percent_for(budget: u64) -> u64 {
-    if let Some(explicit) = room_percent() {
-        return explicit;
-    }
-    if crate::residency::is_small_vram(budget) { 85 } else { 90 }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2136,7 +2108,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept(Some(budget));
+                + targets_room_kept();
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4648,18 +4620,6 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
-    #[test]
-    fn targets_room_reserve_scales_for_small_vram() {
-        const MIB: u64 = 1 << 20;
-        const GIB: u64 = 1 << 30;
-        assert_eq!(targets_room_reserve_bytes(None, None), 3072 * MIB);
-        assert_eq!(targets_room_reserve_bytes(Some(7067 * MIB), None), 1536 * MIB);
-        assert_eq!(targets_room_reserve_bytes(Some(8 * GIB), None), 1536 * MIB);
-        assert_eq!(targets_room_reserve_bytes(Some(12 * GIB), None), 3072 * MIB);
-        assert_eq!(targets_room_reserve_bytes(Some(7067 * MIB), Some(2048)), 2048 * MIB);
-        assert_eq!(targets_room_reserve_bytes(Some(12 * GIB), Some(10000)), 8192 * MIB);
-    }
-
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -4718,4 +4678,231 @@ float4 lit() : SV_Target { return 1.0; }
             );
         }
     }
+}
+
+#[cfg(windows)]
+pub fn framegen_inspect(desc: *const c_void) {
+    use std::sync::atomic::Ordering;
+
+    let mut bytes = [0u8; 0x168];
+
+    if !crate::host::read_into(desc.cast(), &mut bytes) {
+        eprintln!("FRAMEGEN: descriptor read failed");
+        return;
+    }
+
+    let ty = u64::from_le_bytes(
+        bytes[0..8].try_into().unwrap()
+    );
+
+    eprintln!("FRAMEGEN: descriptor type={:#x}", ty);
+
+    if ty != 0x00010001 {
+        return;
+    }
+
+    for (role, offset) in [
+        ("color", 0x18usize),
+        ("depth", 0x48usize),
+        ("motion_vectors", 0x78usize),
+        ("output", 0x138usize),
+    ] {
+        let ptr = u64::from_le_bytes(
+            bytes[offset..offset+8].try_into().unwrap()
+        ) as usize as This;
+
+        if !is_resource(ptr) {
+            eprintln!(
+                "FRAMEGEN: {} invalid resource {:p}",
+                role, ptr
+            );
+            continue;
+        }
+
+        if let Some(native) = made_copy(ptr) {
+            let d = unsafe { native.texture.GetDesc() };
+
+            eprintln!(
+                "FRAMEGEN: {} RESOLVED {}x{} format={} state={:#x}",
+                role,
+                d.Width,
+                d.Height,
+                d.Format.0,
+                native.state.load(Ordering::Relaxed)
+            );
+        } else {
+            eprintln!(
+                "FRAMEGEN: {} valid but no native texture",
+                role
+            );
+        }
+    }
+}
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct FrameGenParams {
+    pub rw: u32,
+    pub rh: u32,
+    pub dw: u32,
+    pub dh: u32,
+    pub jx: f32,
+    pub jy: f32,
+    pub mx: f32,
+    pub my: f32,
+    pub delta: f32,
+    pub near_z: f32,
+    pub far_z: f32,
+    pub fov: f32,
+    pub meters: f32,
+    pub reset: u32,
+}
+
+// Larp-inspired snapshot-at-dispatch / take-at-submission design. Unlike Larp's
+// shared pair, this bounded pool leases each pair until all recording and
+// presentation lists referring to it have finished (HostList::reset).
+#[cfg(windows)]
+pub(crate) mod fg_inputs {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    const MAX_PAIRS: usize = 4;
+    pub(crate) const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    pub(crate) const BYTES: usize = 0x1b0;
+
+    pub(crate) struct Pair {
+        pub depth: ID3D12Resource,
+        pub motion: ID3D12Resource,
+    }
+    #[derive(Clone)]
+    pub(crate) struct Input {
+        pub pair: Arc<Pair>,
+        pub params: FrameGenParams,
+    }
+    static POOL: Mutex<Vec<Arc<Pair>>> = Mutex::new(Vec::new());
+    static SUBMITTED: Mutex<Option<Input>> = Mutex::new(None);
+    static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static RECORDED: AtomicU64 = AtomicU64::new(0);
+    static MISSING: AtomicU64 = AtomicU64::new(0);
+    static POOL_FULL: AtomicU64 = AtomicU64::new(0);
+    static INVALID: AtomicU64 = AtomicU64::new(0);
+    static PREPARED: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !DISABLED.load(Relaxed) && !SUSPENDED.load(Relaxed) && *ON.get_or_init(|| std::env::var_os("DEVIANT_FG_ENABLE").is_some_and(|v| v == "1"))
+    }
+    pub(crate) fn disable() { DISABLED.store(true, Relaxed); *held(&SUBMITTED) = None; trim(); }
+    pub(crate) fn suspend(yes: bool) {
+        let old = SUSPENDED.swap(yes, Relaxed);
+        if yes && !old { *held(&SUBMITTED) = None; trim(); }
+    }
+    // Keep leased pairs in the bounded pool until every title/display list releases them.
+    pub(crate) fn trim() { held(&POOL).retain(|pair| Arc::strong_count(pair)>1); }
+    fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn allocate(depth: &HostTexture, motion: &HostTexture) -> Option<Arc<Pair>> {
+        let host = crate::host::host()?;
+        let mut pool = held(&POOL);
+        if let Some(pair) = pool.iter().find(|p| Arc::strong_count(p) == 1) {
+            return Some(pair.clone());
+        }
+        if pool.len() >= MAX_PAIRS {
+            POOL_FULL.fetch_add(1, Relaxed);
+            return None;
+        }
+        let make = |source: &ID3D12Resource| -> Option<ID3D12Resource> {
+            let mut desc = unsafe { source.GetDesc() };
+            desc.Alignment = 0;
+            desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut result = None;
+            match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, READ, None, &mut result) } {
+                Ok(()) => result,
+                Err(err) => { eprintln!("FRAMEGEN V2: input allocation failed: {err}"); None }
+            }
+        };
+        let pair = Arc::new(Pair { depth: make(&depth.texture)?, motion: make(&motion.texture)? });
+        pool.push(pair.clone());
+        eprintln!("FRAMEGEN V2: snapshot pair {} / {}", pool.len(), MAX_PAIRS);
+        Some(pair)
+    }
+
+    pub(crate) fn record(list: &crate::host::HostList, b: &[u8]) {
+        if !enabled() { return; }
+        // Clear the last candidate on a failed capture, never use a stale pair.
+        let input = record_inner(list,b);
+        list.fg_set(input);
+    }
+    fn record_inner(list: &crate::host::HostList, b: &[u8]) -> Option<Input> {
+        if b.len() != BYTES { INVALID.fetch_add(1, Relaxed); return None; }
+        let u = |o: usize| u32::from_le_bytes(b[o..o+4].try_into().unwrap());
+        let f = |o: usize| f32::from_bits(u(o));
+        if u(0) != 0x10001 { INVALID.fetch_add(1, Relaxed); return None; }
+        let params = FrameGenParams {
+            rw: u(0x178), rh: u(0x17c), dw: u(0x180), dh: u(0x184),
+            jx: f(0x168), jy: f(0x16c), mx: f(0x170), my: f(0x174),
+            delta: f(0x190), near_z: f(0x19c), far_z: f(0x1a0), fov: f(0x1a4),
+            meters: if f(0x1a8).is_finite() && f(0x1a8) > 0.0 { f(0x1a8) } else { 1.0 },
+            reset: b[0x198] as u32,
+        };
+        // The formats and dimensions established on this title's actual dispatches.
+        if (params.rw, params.rh, params.dw, params.dh) != (1280,720,1920,1080)
+            || ![params.jx,params.jy,params.mx,params.my,params.delta,params.near_z,params.far_z,params.fov].iter().all(|v| v.is_finite())
+            || params.delta <= 0.0 || params.near_z <= 0.0 || params.far_z <= 0.0 || !(0.0..std::f32::consts::PI).contains(&params.fov)
+        { INVALID.fetch_add(1, Relaxed); return None; }
+        let resolve = |o: usize| {
+            let ptr = u64::from_le_bytes(b[o..o+8].try_into().unwrap()) as usize as This;
+            if is_resource(ptr) { made_copy(ptr) } else { None }
+        };
+        let (Some(depth),Some(motion)) = (resolve(0x48),resolve(0x78)) else { MISSING.fetch_add(1, Relaxed); return None; };
+        let dd = unsafe { depth.texture.GetDesc() };
+        let md = unsafe { motion.texture.GetDesc() };
+        if dd.Format != DXGI_FORMAT_R32G8X24_TYPELESS || md.Format != DXGI_FORMAT_R16G16_FLOAT
+            || [dd,md].iter().any(|d| d.Width != 1280 || d.Height != 720 || d.DepthOrArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1)
+        { INVALID.fetch_add(1, Relaxed); return None; }
+        let Some(pair) = allocate(&depth,&motion) else { return None; };
+        list.fg_snapshot(&depth,&pair.depth);
+        list.fg_snapshot(&motion,&pair.motion);
+        RECORDED.fetch_add(1, Relaxed);
+        Some(Input { pair, params })
+    }
+    // Called at the real host submission, in GPU queue order, not at a title
+    // Present call that may be several frames ahead of its submitted lists.
+    pub(crate) fn submitted(lists: &[&crate::host::HostList]) {
+        if !enabled() { return; }
+        for list in lists {
+            if let Some(mut input) = list.fg_recorded() {
+                let mut last = held(&SUBMITTED);
+                if let Some(next) = input.as_mut() {
+                    if last.as_ref().is_some_and(|old| old.params.reset != 0) { next.params.reset = 1; }
+                }
+                *last = input;
+            }
+        }
+    }
+    pub(crate) fn take() -> Option<Input> { held(&SUBMITTED).take() }
+    pub(crate) fn result(prepared: bool, frame: u64) {
+        if prepared { PREPARED.fetch_add(1, Relaxed); } else { SKIPPED.fetch_add(1, Relaxed); }
+        if frame % 120 == 0 {
+            eprintln!("FRAMEGEN V2: frame={} recorded={} missing={} pool_full={} invalid={} prepared={} skipped={}",
+                frame,RECORDED.load(Relaxed),MISSING.load(Relaxed),POOL_FULL.load(Relaxed),INVALID.load(Relaxed),PREPARED.load(Relaxed),SKIPPED.load(Relaxed));
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn framegen_capture(desc: *const c_void) {
+    if !fg_inputs::enabled() { return; }
+    let mut b = [0u8; fg_inputs::BYTES];
+    if !crate::host::read_into(desc.cast(), &mut b) { return; }
+    if u32::from_le_bytes(b[0..4].try_into().unwrap()) != 0x10001 { return; }
+    let list = u64::from_le_bytes(b[0x10..0x18].try_into().unwrap()) as usize as This;
+    crate::list::framegen_record(list, &b);
 }

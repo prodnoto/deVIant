@@ -355,6 +355,7 @@ struct Lower<'a> {
     flat: Option<V>,
     expansion: Option<super::mesh_expand::Layout>,
     expansion_base: Option<V>,
+    expansion_end: Option<usize>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1825,6 +1826,7 @@ impl<'a> Lower<'a> {
             flat: None,
             expansion: None,
             expansion_base: None,
+            expansion_end: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2541,6 +2543,10 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if let Some(end) = self.expansion_end {
+            self.cur = end;
+            self.finalize_expansion(self.expansion.expect("expanded mesh"));
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4998,6 +5004,11 @@ impl<'a> Lower<'a> {
         let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
         let base = layout.group_base(&mut self.s, group);
         self.expansion_base = Some(base);
+        if layout.finalize_in_group {
+            debug_assert_eq!(self.s.lds_dwords, 0);
+            self.s.lds_dwords = layout.shared_words();
+            self.expansion_end = Some(self.s.m.new_block());
+        }
         let lane = self.mesh_thread();
         for (is_vertex, count) in [(false, layout.primitives), (true, layout.vertices)] {
             let culled = self.s.m.i32(CULLED);
@@ -5009,6 +5020,22 @@ impl<'a> Lower<'a> {
                     self.s.m.cmp(self.cur, pred::IULT, index, count)
                 });
                 let guarded = self.begin_guarded(guard);
+                if layout.finalize_in_group {
+                    if is_vertex {
+                        let ptr = layout.shared_flag(&mut self.s, self.cur, index, false);
+                        let zero = self.s.m.i32(0);
+                        self.s.m.store(self.cur, ptr, zero);
+                        if layout.clip_columns != 0 {
+                            let ptr = layout.shared_flag(&mut self.s, self.cur, index, true);
+                            self.s.m.store(self.cur, ptr, zero);
+                        }
+                    } else {
+                        let ptr = layout.shared_primitive(&mut self.s, self.cur, index);
+                        self.s.m.store(self.cur, ptr, culled);
+                    }
+                    self.end_guarded(guarded, &[]);
+                    continue;
+                }
                 let address = if is_vertex {
                     layout.vertex_at(&mut self.s, self.cur, base, index)
                 } else {
@@ -5022,6 +5049,61 @@ impl<'a> Lower<'a> {
                 self.end_guarded(guarded, &[]);
             }
         }
+    }
+
+    fn finalize_expansion(&mut self, layout: super::mesh_expand::Layout) {
+        use super::mesh_expand::{CULLED, write};
+
+        // The original program has no LDS. Each invocation initializes and
+        // owns its flags and primitive. All exits meet here before any lane
+        // reads another lane's exports.
+        self.lds_meeting();
+        let threads = self.s.threads.expect("mesh threads")[0];
+        let lane = self.mesh_thread();
+        let base = self.expansion_base.expect("mesh scratch base");
+        let zero = self.s.m.i32(0);
+        let culled = self.s.m.i32(CULLED);
+        let mask = self.s.m.i32(0x1ff);
+        for first in (0..layout.primitives).step_by(threads as usize) {
+            let first_value = self.s.m.i32(first);
+            let index = self.s.m.bin(self.cur, Bin::Add, lane, first_value);
+            let guard = (first + threads > layout.primitives).then(|| {
+                let count = self.s.m.i32(layout.primitives);
+                self.s.m.cmp(self.cur, pred::IULT, index, count)
+            });
+            let guarded = self.begin_guarded(guard);
+            let b = self.cur;
+            let value = if first == 0 {
+                let ptr = layout.shared_primitive(&mut self.s, b, index);
+                let packed = self.s.m.load(b, ptr);
+                let live = self.s.m.cmp(b, pred::SGE, packed, zero);
+                let mut valid = live;
+                for corner in 0..3 {
+                    // The primitive exporter bounds-checks corners. Its
+                    // culled sentinel has three zero indices.
+                    let shift = self.s.m.i32(corner * 10);
+                    let shifted = self.s.m.bin(b, Bin::LShr, packed, shift);
+                    let vertex = self.s.m.bin(b, Bin::And, shifted, mask);
+                    let ptr = layout.shared_flag(&mut self.s, b, vertex, false);
+                    let mut flags = self.s.m.load(b, ptr);
+                    if layout.clip_columns != 0 {
+                        let ptr = layout.shared_flag(&mut self.s, b, vertex, true);
+                        let clip = self.s.m.load(b, ptr);
+                        flags = self.s.m.bin(b, Bin::And, flags, clip);
+                    }
+                    let written = self.s.m.cmp(b, pred::NE, flags, zero);
+                    valid = self.s.m.bin(b, Bin::And, valid, written);
+                }
+                self.s.m.select(b, valid, packed, culled)
+            } else {
+                // There cannot be a primitive export from a nonexistent lane.
+                culled
+            };
+            let address = layout.primitive_at(&mut self.s, b, base, index);
+            write(&mut self.s, b, address, value);
+            self.end_guarded(guarded, &[]);
+        }
+        self.s.m.terminate(self.cur, Term::Ret);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -5350,7 +5432,7 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
-        if self.s.lds_dwords == 0 {
+        if self.s.lds_dwords == 0 || self.expansion_end.is_some() {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
@@ -12822,13 +12904,19 @@ impl<'a> Lower<'a> {
                 return Err("primitive attributes in mesh expansion");
             }
             let index = self.mesh_thread();
-            let vertex = layout.vertex_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index);
+            let vertex = layout.payload_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index);
             if e.target == Target::Position(0) && !stores.is_empty() {
                 if stores.len() != 4 {
                     return Err("a partial position export in mesh expansion");
                 }
                 let written = self.s.m.i32(1);
-                super::mesh_expand::write(&mut self.s, self.cur, vertex, written);
+                if layout.finalize_in_group {
+                    let ptr = layout.shared_flag(&mut self.s, self.cur, index, false);
+                    self.s.m.store(self.cur, ptr, written);
+                } else {
+                    let marker = layout.export_marker_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index, vertex);
+                    super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+                }
             }
             if e.target == Target::Position(1) && layout.clip_columns != 0 {
                 if stores.len() != usize::from(layout.clip_columns) {
@@ -12837,10 +12925,16 @@ impl<'a> Lower<'a> {
                 // The position and clip exports can be on different paths.
                 // A vertex is readable only after both flags are written in
                 // this invocation, regardless of their order.
-                let four = self.s.m.i32(4);
-                let marker = self.s.m.bin(self.cur, Bin::Add, vertex, four);
                 let written = self.s.m.i32(1);
-                super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+                if layout.finalize_in_group {
+                    let ptr = layout.shared_flag(&mut self.s, self.cur, index, true);
+                    self.s.m.store(self.cur, ptr, written);
+                } else {
+                    let four = self.s.m.i32(4);
+                    let marker = layout.export_marker_at(&mut self.s, self.cur, self.expansion_base.unwrap(), index, vertex);
+                    let marker = self.s.m.bin(self.cur, Bin::Add, marker, four);
+                    super::mesh_expand::write(&mut self.s, self.cur, marker, written);
+                }
             }
             Some((layout, vertex))
         } else {
@@ -12878,6 +12972,27 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let x = if self.s.pixel && matches!(e.target, Target::Color(_))
+                && suffix == ".f32" && super::nan_guard()
+            {
+                let c = self.cur;
+                let bits = self.as_int(x);
+                let (magnitude, infinity, sign, half_max) = (
+                    self.s.m.i32(0x7fff_ffff), self.s.m.i32(0x7f80_0000),
+                    self.s.m.i32(0x8000_0000), self.s.m.i32(65_504.0_f32.to_bits()),
+                );
+                let abs = self.s.m.bin(c, Bin::And, bits, magnitude);
+                let nan = self.s.m.cmp(c, pred::IUGT, abs, infinity);
+                let infinite = self.s.m.cmp(c, pred::EQ, abs, infinity);
+                let negative = self.s.m.bin(c, Bin::And, bits, sign);
+                let signed_max = self.s.m.bin(c, Bin::Or, half_max, negative);
+                let finite = self.s.m.select(c, infinite, signed_max, bits);
+                let zero = self.s.m.i32(0);
+                let result = self.s.m.select(c, nan, zero, finite);
+                self.as_float(result)
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -12972,10 +13087,15 @@ impl<'a> Lower<'a> {
             *slot = i;
         }
         if let Some(layout) = self.expansion {
-            let addr = layout.primitive_at(&mut self.s, c, self.expansion_base.unwrap(), flat);
             let invalid = self.s.m.i32(super::mesh_expand::CULLED);
             let packed = self.s.m.select(c, culled, invalid, x);
-            super::mesh_expand::write(&mut self.s, c, addr, packed);
+            if layout.finalize_in_group {
+                let ptr = layout.shared_primitive(&mut self.s, c, flat);
+                self.s.m.store(c, ptr, packed);
+            } else {
+                let addr = layout.primitive_at(&mut self.s, c, self.expansion_base.unwrap(), flat);
+                super::mesh_expand::write(&mut self.s, c, addr, packed);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -13091,7 +13211,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                self.expansion_end.map_or(Term::Ret, Term::Br)
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -13158,7 +13278,7 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        self.s.m.terminate(a, self.expansion_end.map_or(Term::Ret, Term::Br));
         self.abort = Some(a);
         a
     }

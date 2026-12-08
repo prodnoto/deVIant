@@ -37,7 +37,7 @@ impl Launcher {
         });
     }
 
-    fn runtime_choice(&mut self, ui: &mut Ui, idle: bool) {
+    pub(super) fn runtime_choice(&mut self, ui: &mut Ui, idle: bool) {
         let ru = self.settings.russian;
         let mut paths = self.candidates.clone();
         for path in &self.settings.runtimes {
@@ -45,27 +45,29 @@ impl Launcher {
                 paths.push(path.clone());
             }
         }
-        let build = self
-            .prepared
-            .as_ref()
-            .map(|p| &p.build)
-            .filter(|_| self.valid);
         let mut selected = None;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(idle, |ui| {
+            ui.add_enabled_ui(idle && !paths.is_empty(), |ui| {
                 ComboBox::from_id_salt("local-runtime")
-                    .selected_text(runtime::build_name(&self.settings.runtime, build))
-                    .width(230.0)
+                    .selected_text(tr(
+                        ru,
+                        "Detected & saved builds",
+                        "Найденные и сохранённые сборки",
+                    ))
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         for path in paths {
-                            let active = path == self.settings.runtime;
-                            let build = active.then_some(build).flatten();
-                            if !self.settings.advanced && runtime::development_build(&path, build) {
-                                continue;
-                            }
+                            let date = path
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .map(platform::local_date)
+                                .unwrap_or_default();
                             if ui
-                                .selectable_label(active, runtime::build_name(&path, build))
-                                .on_hover_text(path.display().to_string())
+                                .selectable_label(
+                                    path == self.settings.runtime,
+                                    format!("{} · {date}", path.display()),
+                                )
                                 .clicked()
                             {
                                 selected = Some(path);
@@ -73,170 +75,34 @@ impl Launcher {
                         }
                     });
             });
-            if let Some(p) = self.prepared.as_ref().filter(|_| self.valid) {
-                let version = p.build.version.as_deref().unwrap_or("—");
-                let hash = p.build.commit.as_deref().map_or("—", |hash| &hash[..8]);
-                ui.label(format!(
-                    "{version} · {hash} · {}",
-                    platform::local_date(p.modified())
-                ))
-                .on_hover_text(format!(
-                    "{}
+            if let Some(p) = &self.prepared {
+                ui.label(tr(ru, "Build details", "Сведения о сборке"))
+                    .on_hover_text(format!(
+                        "{}
+{}
 BLAKE3 {}",
-                    p.executable.display(),
-                    p.build.hash
-                ));
+                        p.executable.display(),
+                        platform::local_date(p.modified()),
+                        p.build.hash
+                    ));
             }
         });
-        if self.is_development_build() {
-            ui.colored_label(
-                AMBER,
-                tr(
-                    ru,
-                    "Development build. CPU-heavy work can be much slower.",
-                    "Сборка для разработки. Операции на CPU могут идти значительно медленнее.",
-                ),
-            );
-        }
         if let Some(path) = selected {
             self.changed_path(Field::Runtime, path);
         }
     }
 
-    pub(super) fn game_setup(&mut self, ui: &mut Ui, ctx: &Context, busy: bool) {
-        let ru = self.settings.russian;
-        ui.heading(self.page.label(ru));
-        self.profile_manager(ui, ctx);
-        ui.separator();
-        let package_set = !self.settings.paths.game_dir.as_os_str().is_empty();
-        CollapsingHeader::new(tr(ru, "Game package", "Папка игры"))
-            .default_open(!package_set)
-            .show(ui, |ui| self.path_row(ui, ctx, Field::Game, !busy));
-        if package_set {
-            ui.add(
-                Label::new(
-                    RichText::new(self.settings.paths.game_dir.display().to_string())
-                        .small()
-                        .color(MUTED),
-                )
-                .truncate(),
-            )
-            .on_hover_text(self.settings.paths.game_dir.display().to_string());
-        }
-        ui.separator();
-        ui.strong(tr(ru, "Runtime Manager", "Менеджер сборок"));
-        self.runtime_choice(ui, !busy);
-        CollapsingHeader::new(tr(
-            ru,
-            "Runtime executable path",
-            "Путь к исполняемому файлу",
-        ))
-        .default_open(self.settings.runtime.as_os_str().is_empty())
-        .show(ui, |ui| self.path_row(ui, ctx, Field::Runtime, !busy));
-        ui.separator();
-        self.preset_row(ui, busy);
-        self.graphics(ui, busy);
-        if self.settings.advanced {
-            CollapsingHeader::new(tr(ru, "Title arguments", "Аргументы игры")).show(ui, |ui| {
-                caption(
-                    ui,
-                    tr(
-                        ru,
-                        "One argument per line. Blank lines are ignored.",
-                        "Один аргумент в строке. Пустые строки пропускаются.",
-                    ),
-                );
-                let mut args = self.settings.title_args.join("\n");
-                if ui
-                    .add_enabled(
-                        !busy,
-                        TextEdit::multiline(&mut args)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    self.settings.title_args = args.split('\n').map(str::to_owned).collect();
-                    self.persist_preferences();
-                }
-            });
-        }
-        if !self.valid
-            && let Some(error) = &self.error
-        {
-            ui.colored_label(ERROR, error);
-        }
-    }
-
     pub(super) fn settings(&mut self, ui: &mut Ui, ctx: &Context, busy: bool) {
         let ru = self.settings.russian;
-        ui.heading(self.page.label(ru));
-        ui.horizontal_wrapped(|ui| {
-            for (page, label) in [
-                (SettingsPage::General, tr(ru, "General", "Общие")),
-                (SettingsPage::Storage, tr(ru, "Storage", "Хранилище")),
-                (
-                    SettingsPage::System,
-                    tr(ru, "System & Compatibility", "Совместимость"),
-                ),
-                (SettingsPage::Updates, tr(ru, "Updates", "Обновления")),
-                (SettingsPage::Advanced, tr(ru, "Advanced", "Расширенные")),
-            ] {
-                if ui
-                    .selectable_value(&mut self.settings_page, page, label)
-                    .changed()
-                    && page == SettingsPage::Storage
-                {
-                    self.refresh_cache(ctx);
-                }
-            }
-        });
-        ui.separator();
-        match self.settings_page {
-            SettingsPage::General => self.general(ui, busy),
-            SettingsPage::Storage => self.cache_page(ui, ctx),
-            SettingsPage::System => self.compatibility(ui, ctx),
-            SettingsPage::Updates => self.releases(ui, ctx),
-            SettingsPage::Advanced => {
-                if ui
-                    .add_enabled(
-                        !busy,
-                        Checkbox::new(&mut self.settings.advanced, "Developer Mode"),
-                    )
-                    .changed()
-                {
-                    self.persist_preferences();
-                }
-                caption(
-                    ui,
-                    tr(
-                        ru,
-                        "Shows Debug builds and title arguments in Game Setup.",
-                        "Показывает Debug-сборки и аргументы в настройках игры.",
-                    ),
-                );
-                if ui
-                    .add_enabled(
-                        !busy,
-                        Button::new(tr(
-                            ru,
-                            "Import victory.toml…",
-                            "Импортировать victory.toml…",
-                        )),
-                    )
-                    .clicked()
-                {
-                    self.import_config(ctx);
-                }
-                if ui.link(Page::Developer.label(ru)).clicked() {
-                    self.page = Page::Developer;
-                }
-            }
-        }
-    }
-
-    fn preset_row(&mut self, ui: &mut Ui, busy: bool) {
-        let ru = self.settings.russian;
+        ui.heading(RichText::new(tr(ru, "Settings", "Настройки")).strong());
+        caption(
+            ui,
+            tr(
+                ru,
+                "Valid changes save automatically.",
+                "Корректные изменения сохраняются автоматически.",
+            ),
+        );
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(tr(ru, "Launch preset", "Пресет запуска"));
@@ -263,6 +129,15 @@ BLAKE3 {}",
                 });
                 if let Some(preset) = selected {
                     self.apply_preset(preset);
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        Button::new(tr(ru, "Reset to Recommended", "Сбросить к Recommended")),
+                    )
+                    .clicked()
+                {
+                    self.apply_preset(Preset::Recommended);
                 }
             });
             caption(
@@ -296,13 +171,15 @@ BLAKE3 {}",
                 },
             );
         });
-    }
-
-    fn general(&mut self, ui: &mut Ui, busy: bool) {
-        let ru = self.settings.russian;
+        CollapsingHeader::new(tr(ru, "Graphics & console", "Графика и консоль"))
+            .show(ui, |ui| self.graphics(ui, busy));
         card(ui, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                let previous = (self.settings.russian, self.settings.behavior);
+                let previous = (
+                    self.settings.russian,
+                    self.settings.behavior,
+                    self.settings.advanced,
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr(ru, "Language", "Язык"));
                     ComboBox::from_id_salt("language")
@@ -311,6 +188,7 @@ BLAKE3 {}",
                             ui.selectable_value(&mut self.settings.russian, false, "English");
                             ui.selectable_value(&mut self.settings.russian, true, "Русский");
                         });
+                    ui.checkbox(&mut self.settings.advanced, "Advanced Mode");
                     let mut minimize = self.settings.behavior == Behavior::Minimize;
                     if ui
                         .checkbox(
@@ -326,352 +204,33 @@ BLAKE3 {}",
                         };
                     }
                 });
-                if previous != (self.settings.russian, self.settings.behavior) {
+                if previous
+                    != (
+                        self.settings.russian,
+                        self.settings.behavior,
+                        self.settings.advanced,
+                    )
+                {
                     self.persist_preferences();
                 }
             });
         });
-        if ui.link(tr(ru, "About deVIant", "О deVIant")).clicked() {
-            self.about_open = true;
-        }
-    }
-
-    fn switch_profile(&mut self, name: String, profile: Profile) {
-        let previous = Profile::from_settings(&self.settings);
-        self.profiles.capture(&self.settings);
-        self.profiles.previous =
-            Some((std::mem::replace(&mut self.profiles.active, name), previous));
-        profile.apply(&mut self.settings);
-        self.profiles.capture(&self.settings);
-        self.undo = None;
-        self.why = false;
-        self.invalidate();
-    }
-
-    fn profile_manager(&mut self, ui: &mut Ui, ctx: &Context) {
-        let ru = self.settings.russian;
-        let idle = self.work.is_none();
-        let mut name = self.profiles.active.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(tr(ru, "Profile", "Профиль"));
-            ui.add_enabled_ui(idle, |ui| {
-                ComboBox::from_id_salt("profile-manager")
-                    .selected_text(&name)
-                    .width(160.0)
-                    .show_ui(ui, |ui| {
-                        for key in self.profiles.entries.keys() {
-                            ui.selectable_value(&mut name, key.clone(), key);
-                        }
-                    });
-            });
-        });
-        if name != self.profiles.active
-            && let Some(profile) = self.profiles.entries.get(&name).cloned()
-        {
-            self.switch_profile(name, profile);
-        }
-        CollapsingHeader::new(tr(ru, "Manage profiles", "Управление профилями"))
-            .default_open(self.pending_profile.is_some())
-            .show(ui, |ui| {
-                if let Some(imported) = &self.pending_profile {
-                    caption(
-                        ui,
-                        tr(
-                            ru,
-                            "Enter a name to save the imported profile.",
-                            "Укажите имя импортированного профиля.",
-                        ),
-                    );
-                    if !imported.runtime.as_os_str().is_empty() {
-                        key_value(
-                            ui,
-                            tr(ru, "Imported executable", "Импортируемый файл"),
-                            imported.runtime.display().to_string(),
-                        );
-                    }
-                }
-                ui.add_enabled(
-                    idle,
-                    TextEdit::singleline(&mut self.profile_name)
-                        .hint_text(tr(ru, "Profile name", "Имя профиля"))
-                        .char_limit(48),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (mode, label) in [
-                        (0, tr(ru, "New", "Создать")),
-                        (1, tr(ru, "Duplicate", "Дублировать")),
-                        (2, tr(ru, "Rename", "Переименовать")),
-                        (
-                            3,
-                            tr(
-                                ru,
-                                "Use imported profile",
-                                "Применить импортированный профиль",
-                            ),
-                        ),
-                    ] {
-                        if mode == 3 && self.pending_profile.is_none() {
-                            continue;
-                        }
-                        if ui.add_enabled(idle, Button::new(label)).clicked() {
-                            let name = self.profile_name.trim().to_owned();
-                            match self.profiles.check_name(&name) {
-                                Ok(()) => {
-                                    match mode {
-                                        0 => self.switch_profile(
-                                            name,
-                                            Profile {
-                                                runtime: self.settings.runtime.clone(),
-                                                ..Profile::default()
-                                            },
-                                        ),
-                                        1 => self.switch_profile(
-                                            name,
-                                            Profile::from_settings(&self.settings),
-                                        ),
-                                        2 => {
-                                            self.profiles.entries.remove(&self.profiles.active);
-                                            self.profiles.active = name;
-                                            self.profiles.capture(&self.settings);
-                                            self.persist_preferences();
-                                        }
-                                        _ => {
-                                            let profile = self.pending_profile.take().unwrap();
-                                            self.switch_profile(name, profile);
-                                        }
-                                    }
-                                    self.profile_name.clear();
-                                }
-                                Err(error) => self.fail("profile", error),
-                            }
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && self.profiles.entries.len() > 1,
-                            Button::new(tr(ru, "Delete…", "Удалить…")),
-                        )
-                        .clicked()
-                    {
-                        self.confirm_delete_profile = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && self.profiles.previous.is_some(),
-                            Button::new(tr(ru, "Restore previous", "Вернуть предыдущий")),
-                        )
-                        .clicked()
-                        && let Some((name, profile)) = self.profiles.previous.take()
-                    {
-                        self.switch_profile(name, profile);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            idle,
-                            Button::new(tr(ru, "Import profile…", "Импорт профиля…")),
-                        )
-                        .clicked()
-                    {
-                        let owner = self.owner;
-                        self.work(Work::Dialog);
-                        self.task(ctx, move || {
-                            Event::ProfileImported((|| {
-                                let Some(path) = platform::pick(Dialog::Profile, owner)? else {
-                                    return Ok(None);
-                                };
-                                anyhow::ensure!(
-                                    path.metadata()?.len() <= 64 * 1024,
-                                    "profile file is too large"
-                                );
-                                Ok(Some(toml::from_str(&std::fs::read_to_string(path)?)?))
-                            })())
-                        });
-                    }
-                    if ui
-                        .add_enabled(
-                            idle,
-                            Button::new(tr(ru, "Export profile…", "Экспорт профиля…")),
-                        )
-                        .clicked()
-                    {
-                        let profile = Profile::from_settings(&self.settings);
-                        let owner = self.owner;
-                        self.work(Work::Dialog);
-                        self.task(ctx, move || {
-                            Event::Exported(
-                                (|| {
-                                    let Some(path) = platform::pick(Dialog::SaveProfile, owner)?
-                                    else {
-                                        return Ok(false);
-                                    };
-                                    victory_core::ensure_outside_repo(&path)?;
-                                    storage::atomic(
-                                        &path,
-                                        toml::to_string_pretty(&profile)?.as_bytes(),
-                                    )?;
-                                    Ok(true)
-                                })(),
-                                ExportKind::Profile,
-                            )
-                        });
-                    }
-                });
-            });
-        if self.confirm_delete_profile {
-            let mut open = true;
-            Window::new(tr(ru, "Delete profile?", "Удалить профиль?"))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(&self.profiles.active);
-                    if ui
-                        .add_enabled(
-                            idle,
-                            Button::new(tr(ru, "Delete profile", "Удалить профиль")),
-                        )
-                        .clicked()
-                        && let Some((next, profile)) = self
-                            .profiles
-                            .entries
-                            .iter()
-                            .find(|(name, _)| **name != self.profiles.active)
-                            .map(|(name, profile)| (name.clone(), profile.clone()))
-                    {
-                        let old = self.profiles.active.clone();
-                        self.switch_profile(next, profile);
-                        self.profiles.entries.remove(&old);
-                        self.confirm_delete_profile = false;
-                    }
-                });
-            self.confirm_delete_profile &= open;
-        }
-        if self.stage.starts_with("profile")
-            && let Some(error) = &self.error
-        {
-            ui.colored_label(ERROR, error);
-        }
-    }
-
-    pub(super) fn developer(&mut self, ui: &mut Ui, busy: bool) {
-        let ru = self.settings.russian;
-        ui.heading(self.page.label(ru));
-        if ui.link(Page::Diagnostics.label(ru)).clicked() {
-            self.page = Page::Diagnostics;
-        }
         if self.settings.advanced {
             self.advanced(ui, busy);
-        } else {
-            caption(
-                ui,
-                tr(
-                    ru,
-                    "Enable Developer Mode to edit runtime overrides.",
-                    "Для переопределений runtime включите режим разработчика.",
-                ),
-            );
-            if ui
-                .link(tr(ru, "Advanced settings", "Расширенные настройки"))
-                .clicked()
-            {
-                self.page = Page::Settings;
-                self.settings_page = SettingsPage::Advanced;
-            }
         }
-        ui.separator();
-        ui.strong(tr(ru, "Compare profiles", "Сравнение профилей"));
-        ComboBox::from_id_salt("compare-profile")
-            .selected_text(self.compare_profile.as_deref().unwrap_or("—"))
-            .show_ui(ui, |ui| {
-                for name in self
-                    .profiles
-                    .entries
-                    .keys()
-                    .filter(|name| **name != self.profiles.active)
-                {
-                    ui.selectable_value(&mut self.compare_profile, Some(name.clone()), name);
-                }
-            });
-        if let Some(profile) = self
-            .compare_profile
-            .as_ref()
-            .and_then(|name| self.profiles.entries.get(name))
-        {
-            let active = Profile::from_settings(&self.settings);
-            if active.runtime != profile.runtime {
-                key_value(
-                    ui,
-                    "Runtime",
-                    format!(
-                        "{} → {}",
-                        active.runtime.display(),
-                        profile.runtime.display()
-                    ),
-                );
-            }
-            if active.console != profile.console {
-                key_value(
-                    ui,
-                    "Console",
-                    format!("{} → {}", active.console.label(), profile.console.label()),
-                );
-            }
-            if active.preset != profile.preset {
-                key_value(
-                    ui,
-                    "Preset",
-                    format!("{} → {}", active.preset.label(), profile.preset.label()),
-                );
-            }
-            if active.precompile != profile.precompile {
-                key_value(
-                    ui,
-                    "Auto prepare",
-                    format!("{} → {}", active.precompile, profile.precompile),
-                );
-            }
-            if active.title_args != profile.title_args {
-                key_value(
-                    ui,
-                    "Title arguments",
-                    format!("{:?} → {:?}", active.title_args, profile.title_args),
-                );
-            }
-            for key in active
-                .overrides
-                .keys()
-                .chain(profile.overrides.keys())
-                .collect::<std::collections::BTreeSet<_>>()
-            {
-                let (a, b) = (active.overrides.get(key), profile.overrides.get(key));
-                if a != b {
-                    key_value(
-                        ui,
-                        key,
-                        format!(
-                            "{} → {}",
-                            a.map_or("Auto", String::as_str),
-                            b.map_or("Auto", String::as_str)
-                        ),
-                    );
-                }
-            }
-            if active == *profile {
-                caption(ui, tr(ru, "Profiles match.", "Профили совпадают."));
-            }
-        }
-        if self.good.is_some()
-            && ui
-                .link(tr(
+        self.releases(ui, ctx);
+        if ui
+            .add_enabled(
+                !busy,
+                Button::new(tr(
                     ru,
-                    "Restore known good",
-                    "Восстановить рабочую конфигурацию",
-                ))
-                .clicked()
+                    "Import victory.toml…",
+                    "Импортировать victory.toml…",
+                )),
+            )
+            .clicked()
         {
-            self.confirm_restore = true;
+            self.import_config(ctx);
         }
     }
 
@@ -913,9 +472,6 @@ BLAKE3 {}",
     pub(super) fn diagnostics(&mut self, ui: &mut Ui, ctx: &Context) {
         let ru = self.settings.russian;
         ui.heading(RichText::new(tr(ru, "Diagnostics", "Диагностика")).strong());
-        if let Some((message, failed)) = self.activity.back() {
-            status_line(ui, message, if *failed { ERROR } else { MUTED });
-        }
         if let Some(error) = &self.error {
             ui.colored_label(ERROR, error);
             caption(
@@ -964,17 +520,14 @@ BLAKE3 {}",
                 let owner = self.owner;
                 self.work(Work::Dialog);
                 self.task(ctx, move || {
-                    Event::Exported(
-                        (|| {
-                            let Some(path) = platform::pick(Dialog::Report, owner)? else {
-                                return Ok(false);
-                            };
-                            victory_core::ensure_outside_repo(&path)?;
-                            storage::atomic(&path, report.as_bytes())?;
-                            Ok(true)
-                        })(),
-                        ExportKind::Report,
-                    )
+                    Event::Export((|| {
+                        let Some(path) = platform::pick(Dialog::Report, owner)? else {
+                            return Ok(false);
+                        };
+                        victory_core::ensure_outside_repo(&path)?;
+                        storage::atomic(&path, report.as_bytes())?;
+                        Ok(true)
+                    })())
                 });
             }
             if ui
@@ -1201,7 +754,6 @@ BLAKE3 {}",
     pub(super) fn about(&self, ui: &mut Ui) {
         let ru = self.settings.russian;
         card(ui, |ui| {
-            logo(ui, &self.logo, 184.0);
             ui.heading("Xbox Series Compatibility Layer");
             caption(
                 ui,
