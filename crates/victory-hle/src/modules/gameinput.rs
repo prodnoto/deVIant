@@ -1204,10 +1204,16 @@ mod host {
                     }
                 }
             }
+            if victory_gpu::settings_menu_captures_input() {
+                return Some(PadState::default());
+            }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            if victory_gpu::settings_menu_captures_input() {
+                return Vec::new();
+            }
             let mut down = scripted();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1220,6 +1226,7 @@ mod host {
                 down.extend(held);
             }
             down.into_iter()
+                .filter(|vk| !matches!(*vk, 0x70 | 0x72))
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
                     scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },

@@ -502,7 +502,14 @@ impl Drop for Memory {
 /// the reference. `pointers` is what node pointers count from, in bytes
 /// before the first node.
 fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
-    let (shader, res) = build(wide, descriptor).expect("the program lowers");
+    run_nodes(wide, descriptor, pointers, sort, false);
+}
+
+fn run_nodes(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool, empty: bool) {
+    let before = super::PROBE_RAYS_TEST.replace(Some(empty));
+    let built = build(wide, descriptor);
+    super::PROBE_RAYS_TEST.set(before);
+    let (shader, res) = built.expect("the program lowers");
     assert_eq!(res.bvh.len(), 1);
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison
@@ -575,6 +582,8 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
             for t in 0..THREADS as usize {
                 let case = batch.get(t).copied().flatten();
                 let want = match batch.get(t) {
+                    Some(Some((_, 4 | 5, _))) if empty => [bvh::NONE; 4],
+                    Some(Some(_)) if empty => bvh::MISS.map(f32::to_bits),
                     Some(c) => expected(&scene, c, sort),
                     // A thread past the batch: its record is zeros, so it
                     // is masked out.
@@ -610,6 +619,11 @@ fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 #[test]
 fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     run(false, Descriptor::Table, u64::from(NODES), true);
+}
+
+#[test]
+fn empty_probe_nodes_ignore_live_nodes_and_preserve_inactive_lanes() {
+    run_nodes(true, Descriptor::Table, u64::from(NODES), true, true);
 }
 
 /// Where the tests' title memory puts the buffer: past 4 GiB, on 256 bytes.

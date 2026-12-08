@@ -135,7 +135,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                         ms.max(1),
                     );
                 }
-                crate::queue::release_held(false, crate::queue::Releaser::Queue);
+                crate::queue::release_held(false);
             }
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
@@ -177,7 +177,7 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(false);
     S_OK
 }
 

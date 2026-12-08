@@ -1300,6 +1300,55 @@ mod relay_tests {
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static IDLE_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn idle_snapshot_bytes() -> u64 {
+    IDLE_SNAPSHOT_BYTES.load(Ordering::Relaxed)
+}
+
+fn snapshot_limit(headroom: Option<u64>, pressure: bool) -> usize {
+    if headroom.is_some_and(|b| b < 512 << 20) {
+        64 << 20
+    } else if pressure {
+        128 << 20
+    } else {
+        512 << 20
+    }
+}
+
+fn current_snapshot_limit() -> usize {
+    snapshot_limit(crate::residency::headroom(), crate::residency::pressured())
+}
+
+fn trim_snapshot_buffers(pool: &mut Vec<Vec<u8>>, limit: usize, count: usize) -> Vec<Vec<u8>> {
+    let bytes = pool.iter().fold(0usize, |n, v| n.saturating_add(v.capacity()));
+    if bytes <= limit && pool.len() <= count {
+        return Vec::new();
+    }
+    pool.sort_unstable_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let (mut kept, mut total) = (0, 0usize);
+    for i in 0..pool.len() {
+        let bytes = pool[i].capacity();
+        if kept < count && bytes <= limit.saturating_sub(total) {
+            total += bytes;
+            pool.swap(kept, i);
+            kept += 1;
+        }
+    }
+    pool.split_off(kept)
+}
+
+fn record_idle_snapshots(pool: &[Vec<u8>]) {
+    IDLE_SNAPSHOT_BYTES.store(pool.iter().map(|v| v.capacity() as u64).sum(), Ordering::Relaxed);
+}
+
+pub(crate) fn trim_idle_snapshots() {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let gone = trim_snapshot_buffers(&mut pool, current_snapshot_limit(), snapshots_kept());
+    record_idle_snapshots(&pool);
+    drop(pool);
+    drop(gone);
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
@@ -1314,10 +1363,12 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let reused = fit.map(|i| pool.swap_remove(i));
+    if let Some(v) = &reused {
+        IDLE_SNAPSHOT_BYTES.fetch_sub(v.capacity() as u64, Ordering::Relaxed);
+    }
+    drop(pool);
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1336,26 +1387,41 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// Return a completed snapshot to the idle cache. Never retain a single
+/// oversized buffer above the cap. Active snapshots are not affected.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
+    let gone = trim_snapshot_buffers(&mut pool, current_snapshot_limit(), snapshots_kept());
+    record_idle_snapshots(&pool);
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+#[cfg(test)]
+mod v7_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn idle_cap_is_strict_and_keeps_fitting_buffers() {
+        let mut pool = vec![Vec::with_capacity(256), Vec::with_capacity(64),
+                            Vec::with_capacity(32), Vec::with_capacity(16)];
+        let gone = trim_snapshot_buffers(&mut pool, 80, 2);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.iter().map(|v| v.capacity()).sum::<usize>(), 80);
+        assert_eq!(gone.len(), 2);
+        let gone = trim_snapshot_buffers(&mut pool, 0, 0);
+        assert!(pool.is_empty());
+        assert_eq!(gone.len(), 2);
+    }
+
+    #[test]
+    fn cache_headroom_policy() {
+        assert_eq!(snapshot_limit(Some(4 << 30), false), 512 << 20);
+        assert_eq!(snapshot_limit(Some(1 << 30), true), 128 << 20);
+        assert_eq!(snapshot_limit(Some(300 << 20), true), 64 << 20);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1626,6 +1692,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    // V8: wide() already executes a lone job here; avoid building the
+    // Arc, atomic counter and boxed closure for zero/one work items.
+    if n < 2 {
+        (0..n).for_each(work);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -2520,6 +2592,11 @@ mod merge_tests {
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Live mirror count and logical bytes, including copies held by lists pending retirement.
+pub(crate) fn live_mirrors() -> [u64; 2] {
+    LIVE.each_ref().map(|value| value.load(Ordering::Relaxed))
+}
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -4273,7 +4350,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, regions: u64, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -4281,9 +4358,10 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        let bytes = card_hash_bytes(card.size) * regions;
+        *before = make(bytes);
         if before.is_some() {
-            CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            CARD_BYTES[1].fetch_add(bytes, Ordering::Relaxed);
         }
         before.is_some()
     }
@@ -5311,6 +5389,38 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+static EXACT_WITHOUT_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn exact_without_window_count() -> u64 {
+    EXACT_WITHOUT_WINDOW.load(Ordering::Relaxed)
+}
+
+/// Use the existing exact mirror directly when the legacy window would be made only
+/// to discover that the view cannot bind to it. This introduces no new alias:
+/// the same (address, length) exact mirror was bound on the old path. Ordinary
+/// bounded views and unsized views keep their homes.
+pub(crate) fn exact_without_window(
+    base: u64, width: u64, address: u64, len: u64, off_elements: impl FnOnce(u64) -> bool,
+) -> Option<Arc<Shadow>> {
+    let end = base.checked_add(width)?;
+    if width <= 1 || len <= 1 || address < base || address.checked_add(len)? > end || fine() || crate::inplace::level() != 0 {
+        return None;
+    }
+    // Keep the registered-buffer decision stable through the lookup of the exact
+    // copy. As in lookup(), the innermost registration that covers the parent wins.
+    let registered = buffers_read();
+    let parent_start = registered
+        .range(..=(base, usize::MAX)).rev().take(64)
+        .find_map(|(&(start, _), entry)| (entry.end >= end).then_some(start))
+        .unwrap_or(base & !(WINDOW - 1));
+    if !off_elements(address - parent_start) {
+        return None;
+    }
+    let shadow = exact(address, len)?;
+    EXACT_WITHOUT_WINDOW.fetch_add(1, Ordering::Relaxed);
+    Some(shadow)
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5503,6 +5613,31 @@ mod window_tests {
         WINDOW, cover, default_card_limits, default_window_card_limit, grid, holder, longest_tail,
         resolve_card_limits, resolve_window_card_limit, tail_of, window_of,
     };
+
+    #[test]
+    fn exact_views_defer_full_mirror_until_an_unsized_view_needs_it() {
+        use super::{Arc, LOOSE, exact, exact_without_window, find, host};
+        if host().is_none() {
+            return;
+        }
+        let memory = vec![0u8; (2 * WINDOW) as usize];
+        let base = (memory.as_ptr() as u64).next_multiple_of(WINDOW);
+        let start = base + 8;
+        let len = 128;
+        let misaligned = |offset: u64| !offset.is_multiple_of(16);
+        let sized = exact_without_window(base, WINDOW, start, len, misaligned).unwrap();
+        assert_eq!(sized.span(), (start, len));
+        assert!(!LOOSE.read().unwrap().contains_key(&(base, WINDOW)));
+        let again = exact_without_window(base, WINDOW, start, len, misaligned).unwrap();
+        assert!(Arc::ptr_eq(&sized, &again));
+        assert!(exact_without_window(base, WINDOW, base + 16, len, misaligned).is_none());
+        assert!(exact_without_window(base, WINDOW, base + WINDOW - 8, len, misaligned).is_none());
+        let root = find(start, 1).unwrap();
+        assert_eq!(root.span(), (base, WINDOW));
+        let bounded = find(start + 8, len).unwrap();
+        assert!(Arc::ptr_eq(&root, &bounded));
+        assert!(Arc::ptr_eq(&sized, &exact(start, len).unwrap()));
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {

@@ -20,13 +20,23 @@ pub struct MeshExpansion {
     pub vertices_per_group: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Packing {
+    Original,
+    GroupValidation,
+    Compact,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub bytes_per_group: u32,
     pub vertices: u32,
     pub primitives: u32,
     pub clip_columns: u8,
+    pub finalize_in_group: bool,
     vertex_stride: u32,
+    packing: Packing,
+    row_offsets: [u8; 32],
 }
 
 impl Layout {
@@ -34,6 +44,7 @@ impl Layout {
         io: &StageIo,
         outputs: &[SigElement],
         prims: &[SigElement],
+        packing: Packing,
     ) -> Result<Self, ShaderError> {
         let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
         let StageIo::Ms(mesh) = io else {
@@ -47,7 +58,8 @@ impl Layout {
             || !(1..=256).contains(&mesh.max_primitives)
             || outputs
                 .iter()
-                .any(|e| !matches!(e.kind, 0 | 3 | 6) || e.row.is_none_or(|r| r >= 32))
+                .any(|e| !matches!(e.kind, 0 | 3 | 6) || e.row.is_none_or(|r| r >= 32)
+                    || e.cols == 0 || u16::from(e.col) + u16::from(e.cols) > 4)
             || !outputs
                 .iter()
                 .any(|e| e.kind == 3 && e.comp == 9 && e.col == 0 && e.cols == 4)
@@ -80,13 +92,32 @@ impl Layout {
             }
         };
         let rows = outputs.iter().filter_map(|e| e.row).max().unwrap_or(0) + 1;
-        let vertex_stride = (1 + u32::from(clip_columns != 0)) * 4 + rows * 16;
+        let mut row_offsets = [0; 32];
+        let payload = if packing == Packing::Compact {
+            let mut widths = [0; 32];
+            for output in outputs {
+                let row = output.row.expect("packed mesh output") as usize;
+                widths[row] = widths[row].max(output.col + output.cols);
+            }
+            let mut components = 0u8;
+            for (offset, width) in row_offsets.iter_mut().zip(widths) {
+                *offset = components;
+                components += width;
+            }
+            u32::from(components) * 4
+        } else {
+            rows * 16
+        };
+        let vertex_stride = (1 + u32::from(clip_columns != 0)) * 4 + payload;
         Ok(Self {
             bytes_per_group: mesh.max_primitives * 4 + mesh.max_vertices * vertex_stride,
             vertices: mesh.max_vertices,
             primitives: mesh.max_primitives,
             clip_columns,
+            finalize_in_group: packing == Packing::GroupValidation,
             vertex_stride,
+            packing,
+            row_offsets,
         })
     }
 
@@ -101,20 +132,54 @@ impl Layout {
 
     /// The first dword is zero until this invocation exports all of position.
     pub(super) fn vertex_at(self, s: &mut Shader, block: usize, base: V, vertex: V) -> V {
+        let stride = if self.packing == Packing::Compact { self.marker_stride() } else { self.vertex_stride };
         offset(
             s,
             block,
             base,
             vertex,
-            self.vertex_stride,
+            stride,
             self.primitives * 4,
         )
     }
 
+    pub(super) fn payload_at(self, s: &mut Shader, block: usize, base: V, vertex: V) -> V {
+        if self.packing == Packing::Compact {
+            let markers = self.marker_stride();
+            offset(s, block, base, vertex, self.vertex_stride - markers, self.primitives * 4 + self.vertices * markers)
+        } else if self.finalize_in_group {
+            // A wave exports the same row for adjacent vertices. Place
+            // those 16-byte vectors together instead of striding over a
+            // complete vertex for every store. Keep the reservation size
+            // unchanged so indirect allocation and draw counts agree.
+            offset(s, block, base, vertex, 16, self.primitives * 4)
+        } else {
+            self.vertex_at(s, block, base, vertex)
+        }
+    }
+
+    pub(super) fn export_marker_at(self, s: &mut Shader, block: usize, base: V, vertex: V, payload: V) -> V {
+        if self.packing == Packing::Compact {
+            self.vertex_at(s, block, base, vertex)
+        } else {
+            payload
+        }
+    }
+
     pub(super) fn component(self, e: &SigElement, col: u8) -> u32 {
-        4 * (1 + u32::from(self.clip_columns != 0))
-            + e.row.expect("packed mesh output") * 16
-            + u32::from(e.col + col) * 4
+        let row = e.row.expect("packed mesh output");
+        let within = u32::from(e.col + col) * 4;
+        if self.packing == Packing::Compact {
+            u32::from(self.row_offsets[row as usize]) * 4 + within
+        } else if self.finalize_in_group {
+            row * 16 * self.vertices + within
+        } else {
+            self.marker_stride() + row * 16 + within
+        }
+    }
+
+    fn marker_stride(self) -> u32 {
+        (1 + u32::from(self.clip_columns != 0)) * 4
     }
 
     pub(super) fn clear_vertex(self, s: &mut Shader, block: usize, at: V) {
@@ -125,6 +190,29 @@ impl Layout {
             write_words(s, block, at, &[zero, zero]);
         }
     }
+
+    fn marker_words(self) -> u32 {
+        self.vertices * (1 + u32::from(self.clip_columns != 0))
+    }
+
+    pub(super) fn shared_words(self) -> u32 {
+        self.marker_words() + self.primitives
+    }
+
+    pub(super) fn shared_flag(self, s: &mut Shader, block: usize, vertex: V, clip: bool) -> V {
+        shared_word(s, block, vertex, if clip { self.vertices } else { 0 })
+    }
+
+    pub(super) fn shared_primitive(self, s: &mut Shader, block: usize, primitive: V) -> V {
+        shared_word(s, block, primitive, self.marker_words())
+    }
+}
+
+fn shared_word(s: &mut Shader, block: usize, index: V, base: u32) -> V {
+    let base = s.m.i32(base);
+    let index = s.m.bin(block, Bin::Add, index, base);
+    let shared = s.lds();
+    s.m.element(block, shared, index)
 }
 
 fn offset(s: &mut Shader, block: usize, base: V, index: V, stride: u32, tail: u32) -> V {
@@ -181,6 +269,38 @@ fn read(s: &mut Shader, block: usize, at: V) -> V {
     word(s, block, loaded, 0)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::MeshIo;
+
+    #[test]
+    fn mesh_expansion_compacts_sparse_output_rows_after_the_marker_plane() {
+        let io = StageIo::Ms(MeshIo {
+            outputs: Vec::new(), clip_cntl: CLIP_VECTOR_0 | 3, threads: 32, max_vertices: 32,
+            max_primitives: 32, topology: 2, lds_bytes: 0,
+        });
+        let position = SigElement {
+            name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let generic = SigElement {
+            name: "TEXCOORD".into(), kind: 0, row: Some(3), cols: 3, usage: 7, ..position.clone()
+        };
+        let clip = SigElement {
+            name: "SV_ClipDistance".into(), kind: 6, row: Some(6), cols: 2, usage: 3, ..position.clone()
+        };
+        let outputs = [position, generic, clip];
+        let original = Layout::new(&io, &outputs, &[], Packing::Original).unwrap();
+        let compact = Layout::new(&io, &outputs, &[], Packing::Compact).unwrap();
+        assert_eq!(compact.marker_stride(), 8);
+        assert_eq!(outputs.each_ref().map(|output| compact.component(output, 0)), [0, 16, 28]);
+        assert_eq!(compact.vertex_stride, 8 + 36);
+        assert_eq!(compact.bytes_per_group, 32 * (4 + 8 + 36));
+        assert!(compact.bytes_per_group < original.bytes_per_group);
+    }
+}
+
 /// VertexID selects the corner and InstanceID selects the meshlet. Every
 /// corner makes the same validity decision, including the vertex-written
 /// masks, so an invalid primitive always has zero area.
@@ -228,40 +348,79 @@ pub(super) fn vertex_shader(layout: Layout, outputs: Vec<SigElement>) -> HostSha
     let done = s.m.new_block();
     s.m.terminate(b, Term::CondBr(prim_ok, check_corners, emit_degenerate));
 
-    let mut valid: Option<V> = None;
-    let mut at = layout.vertex_at(&mut s, check_corners, base, zero);
-    for k in 0..3 {
-        let shift = s.m.i32(k * 10);
+    let at = if layout.finalize_in_group {
+        // The producer has validated the whole triangle. Pull only the
+        // requested corner, which is within the initialized vertex range.
+        let ten = s.m.i32(10);
+        let shift = s.m.bin(check_corners, Bin::Mul, corner, ten);
         let shifted = s.m.bin(check_corners, Bin::LShr, packed, shift);
         let index = s.m.bin(check_corners, Bin::And, shifted, mask);
-        let in_bounds = s.m.cmp(check_corners, pred::IULT, index, limit);
-        let safe = s.m.select(check_corners, in_bounds, index, zero);
-        let address = layout.vertex_at(&mut s, check_corners, base, safe);
-        let loaded = load(
-            &mut s,
-            check_corners,
-            address,
-            if layout.clip_columns == 0 { 1 } else { 3 },
-        );
-        let mut written = word(&mut s, check_corners, loaded, 0);
-        if layout.clip_columns != 0 {
-            let clip_written = word(&mut s, check_corners, loaded, 1);
-            written = s.m.bin(check_corners, Bin::And, written, clip_written);
+        let at = layout.payload_at(&mut s, check_corners, base, index);
+        s.m.terminate(check_corners, Term::Br(emit_valid));
+        at
+    } else if layout.packing == Packing::Compact {
+        // The producer has already rejected out-of-range indices. Check all
+        // three markers, since a lane can take a path without a position or
+        // clip export, even when another lane emitted this primitive.
+        let mut valid = s.m.i32(1);
+        for k in 0..3 {
+            let shift = s.m.i32(k * 10);
+            let shifted = s.m.bin(check_corners, Bin::LShr, packed, shift);
+            let index = s.m.bin(check_corners, Bin::And, shifted, mask);
+            let address = layout.vertex_at(&mut s, check_corners, base, index);
+            let marks = load(&mut s, check_corners, address, if layout.clip_columns == 0 { 1 } else { 3 });
+            let position = word(&mut s, check_corners, marks, 0);
+            valid = s.m.bin(check_corners, Bin::And, valid, position);
+            if layout.clip_columns != 0 {
+                let clip = word(&mut s, check_corners, marks, 1);
+                valid = s.m.bin(check_corners, Bin::And, valid, clip);
+            }
         }
-        let written = s.m.cmp(check_corners, pred::NE, written, zero);
-        let reachable = s.m.bin(check_corners, Bin::And, in_bounds, written);
-        valid = Some(match valid {
-            None => reachable,
-            Some(prev) => s.m.bin(check_corners, Bin::And, prev, reachable),
-        });
-        let k = s.m.i32(k);
-        let select = s.m.cmp(check_corners, pred::EQ, corner, k);
-        at = s.m.select(check_corners, select, address, at);
-    }
-    s.m.terminate(
-        check_corners,
-        Term::CondBr(valid.expect("three corners"), emit_valid, emit_degenerate),
-    );
+        let valid = s.m.cmp(check_corners, pred::NE, valid, zero);
+        let ten = s.m.i32(10);
+        let shift = s.m.bin(check_corners, Bin::Mul, corner, ten);
+        let shifted = s.m.bin(check_corners, Bin::LShr, packed, shift);
+        let index = s.m.bin(check_corners, Bin::And, shifted, mask);
+        let at = layout.payload_at(&mut s, check_corners, base, index);
+        s.m.terminate(check_corners, Term::CondBr(valid, emit_valid, emit_degenerate));
+        at
+    } else {
+        let mut valid: Option<V> = None;
+        let mut at = layout.vertex_at(&mut s, check_corners, base, zero);
+        for k in 0..3 {
+            let shift = s.m.i32(k * 10);
+            let shifted = s.m.bin(check_corners, Bin::LShr, packed, shift);
+            let index = s.m.bin(check_corners, Bin::And, shifted, mask);
+            let in_bounds = s.m.cmp(check_corners, pred::IULT, index, limit);
+            let safe = s.m.select(check_corners, in_bounds, index, zero);
+            let address = layout.vertex_at(&mut s, check_corners, base, safe);
+            let loaded = load(
+                &mut s,
+                check_corners,
+                address,
+                if layout.clip_columns == 0 { 1 } else { 3 },
+            );
+            let mut written = word(&mut s, check_corners, loaded, 0);
+            if layout.clip_columns != 0 {
+                let clip_written = word(&mut s, check_corners, loaded, 1);
+                written = s.m.bin(check_corners, Bin::And, written, clip_written);
+            }
+            let written = s.m.cmp(check_corners, pred::NE, written, zero);
+            let reachable = s.m.bin(check_corners, Bin::And, in_bounds, written);
+            valid = Some(match valid {
+                None => reachable,
+                Some(prev) => s.m.bin(check_corners, Bin::And, prev, reachable),
+            });
+            let k = s.m.i32(k);
+            let select = s.m.cmp(check_corners, pred::EQ, corner, k);
+            at = s.m.select(check_corners, select, address, at);
+        }
+        s.m.terminate(
+            check_corners,
+            Term::CondBr(valid.expect("three corners"), emit_valid, emit_degenerate),
+        );
+        at
+    };
 
     for id in 0..s.outputs.len() {
         let e = &mut s.outputs[id];

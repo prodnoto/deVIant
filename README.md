@@ -8,7 +8,9 @@ An experimental fork of [VIctory](https://github.com/Marvisak/VIctory), focused 
 
 ![Status](https://img.shields.io/badge/status-experimental-orange) ![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue) ![API](https://img.shields.io/badge/graphics-Direct3D%2012-blue) ![Language](https://img.shields.io/badge/language-Rust-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 
-DeVIant extends the existing Xbox Series compatibility layer with a portable graphics path for hardware that falls outside native mesh shader requirements. The primary development target is NVIDIA Pascal, starting with the GeForce GTX 1070. This is a work in progress, not a finished PC port or a general-purpose emulator.
+DeVIant extends the existing Xbox Series compatibility layer with a portable graphics path for hardware that falls outside the native mesh shader requirements. The primary development target is NVIDIA Pascal, starting with the GeForce GTX 1070. This is a work in progress, not a finished PC port or a general-purpose emulator.
+
+> **Development snapshot — December 2, 2026.** The title reaches interactive 3D scenes on the GTX 1070. Recent runs verified fixes for a startup D3D12 resource-state error and one source of water artifacts. Rendering defects, variable frame times and occasional crashes still limit playability.
 
 ## Performance
 
@@ -19,52 +21,58 @@ DeVIant extends the existing Xbox Series compatibility layer with a portable gra
 | CPU | AMD Ryzen 7 5700X |
 | GPU | ASUS ROG Strix GeForce GTX 1070 OC, 8 GB (Pascal) |
 | RAM | 32 GB DDR4-3600 |
-| Graphics API | Direct3D 12, hardware rendering (`VICTORY_D3D12_WARP=0` / unset) |
-| Console profile | Xbox Series S (`--console series-s`) |
-| Scene / output | 1280 × 720 scene targets observed; host 2-pass TAAU + RCAS upscale to 1920 × 1080 swap chain |
+| Graphics API | Direct3D 12, hardware rendering |
+| Console profile | Xbox Series S |
+| Scene / output | 1280 × 720 scene targets observed; 1920 × 1080 swap chain confirmed |
 | Frame generation | None added by DeVIant |
-| FSR 3.1 | Not integrated (host 2-pass TAAU + RCAS chain currently active) |
+| FSR 3.1 | Under investigation; not integrated |
 
-### GTX 1070 benchmarks
+### December 2 GTX 1070 measurements
 
-Local development measurements on the system above using `diag` builds (`--profile diag --features diagnostics`, Debug Layer, capture and `VICTORY_GPU_TIMING` disabled), the Series S profile, hardware rendering, and the default graphics path unless noted. These are single-machine engineering measurements rather than minimum performance guarantees.
+Two 245-second indoor prologue runs used the Series S profile, a diagnostics build from `d21a588`, a warm pipeline cache and hardware rendering. Capture and the Debug Layer were disabled. The table uses consecutive Present intervals from seconds 190–240.
 
-| Date / build or run | Scene / configuration | Run duration | Median frame time | FPS equivalent |
+| Submission settings | Median | p95 | Intervals over 200 ms |
+| --- | ---: | ---: | ---: |
+| Defaults | 119.81 ms | 169.90 ms | 4 |
+| Async submission and up to 8 parts joined | 110.97 ms | 149.88 ms | 0 |
+
+Both runs reached the time limit with zero recorded NVIDIA driver events. Median draw counts differed (5,042 and 4,449), so these runs leave the speedup for a matched scene unmeasured. Async submission and joining remain opt-in for this configuration.
+
+### Historical gameplay benchmarks
+
+Local development measurements on the system above, from November 27–28, 2026. These are selected diagnostic-build runs with the default graphics path, not independent benchmarks or minimum performance guarantees.
+
+| Date / run suffix | Scene / build state | Run duration | Median frame time | FPS equivalent |
 | --- | --- | ---: | ---: | ---: |
-| Dec 7 / `ee980e4` | Interior apartment — defaults, warm cache (desktop capture active) | 225 s | 80.51 ms | 12.42 |
-| Dec 7 / `ee980e4` | Exterior house / porch (`[75–120 s]`) — defaults, warm cache (desktop capture active) | 190 s | 95.58 ms | 10.46 |
-| Dec 7 / `ee980e4` | Exterior deck / movement (`[120–190 s]`) — defaults, warm cache (desktop capture active) | 190 s | 97.77 ms | 10.23 |
-| Dec 6 / `43b7e9c` | Exterior house / porch (`[75–120 s]`) — defaults, clean desktop | 195 s | 88.25–89.19 ms | 11.21–11.33 |
-| Dec 6 / `43b7e9c` | Exterior street view — defaults, prior to 8 GiB VRAM tuning | 195 s | 111.55–113.44 ms | 8.82–8.96 |
-| Dec 2 / `d21a588` | Interior prologue — defaults (s. 190–240: p95 `169.90 ms`, 4 intervals > 200 ms) | 245 s | 119.81 ms | 8.35 |
-| Dec 2 / `d21a588` | Interior prologue — `VICTORY_ASYNC_SUBMIT=1` + `VICTORY_JOIN_PARTS=8` (s. 190–240: p95 `149.88 ms`, 0 > 200 ms) | 245 s | 110.97 ms | 9.01 |
-| Nov 27 / `134300` | Interior prologue — Phase E baseline | Not recorded | 119.05 ms | 8.40 |
-| Nov 27 / `144912` | Interior prologue — eight-source indirect batching | 245 s | 101.70 ms | 9.83 |
-| Nov 27 / `153707` | Interior prologue — Phase F reference | 245 s | 100.30 ms | 9.97 |
+| Nov 27 / `134300` | Indoor prologue — Phase E baseline | Not recorded | 119.05 ms | 8.40 |
+| Nov 27 / `144912` | Indoor prologue — eight-source indirect batching | 245 s | 101.70 ms | 9.83 |
+| Nov 27 / `153707` | Indoor prologue — Phase F reference | 245 s | 100.30 ms | 9.97 |
 | Nov 27 / `153133` | House / deck / phone | 110 s | 147.05 ms | 6.80 |
 | Nov 27 / `153333` | Free-roam save — earlier run | 205 s | 99.10 ms | 10.09 |
 | Nov 27 / `192854` | Free-roam save — triangle-strip candidate, reached street | 205 s | 145.85 ms | 6.86 |
 | Nov 27 / `194334` | Free-roam save — submission-wait reference | 155 s | 148.55 ms | 6.73 |
 | Nov 28 / `060008` | Free-roam save — mirrored placed fills | 155 s | 120.15 ms | 8.32 |
-| Nov 28 / `062756` | Interior prologue — default-path check | 245 s | 120.05 ms | 8.33 |
+| Nov 28 / `062756` | Indoor prologue — default-path check | 245 s | 120.05 ms | 8.33 |
 
-Measurement notes:
-- **Current stability (`ee980e4`)**: The Dec 7 verification suite ran while desktop capture was active (adding GPU/display overhead compared with the clean-desktop `43b7e9c` porch run). Across 5 consecutive exterior runs plus warm interior verification, runs completed with peak DXGI usage of `5910–6069 MiB`, `0` LUT banding regressions, `0` refused passes and `0` D3D12 or NVIDIA driver errors.
-- **Frame-time breakdown (`43b7e9c`)**: Wall-clock ablation with mesh work disabled (`VICTORY_MESH_TEST=skip`) measured `62.5–68.1 ms` on the porch and `75.9–79.9 ms` on the street versus `111.6–113.4 ms` with full meshes — showing that roughly **68%** of exterior frame time is non-mesh work (CPU recording plus non-mesh compute/copy passes) and roughly **32%** is portable mesh expansion.
-- **Async submission trade-off**: While `VICTORY_ASYNC_SUBMIT=1` improved Dec 2 indoor prologue tail pacing (median draw counts differed: `5,042` vs `4,449`), testing on `43b7e9c` regressed the exterior street scene to `123.10–130.30 ms` with higher wait time and VRAM usage. Async submission therefore remains opt-in (`0` by default).
+FPS equivalent is `1000 / median frame time`, rounded to two decimals. This historical table uses the median of the final 12 reporting windows. Scene progression differed across runs, and visual acceptance remains open.
+
+The free-roam optimization reduced the recorded late-window submission-wait median from 51.5 ms to 11.2 ms in two 155-second runs. The scene progression differed, so this is evidence of reduced waiting, not a controlled FPS uplift. Mesh expansion remains a major cost in instrumented GPU profiles.
 
 ### Performance targets
 
-Current warm interior and exterior porch/deck scenes reach **10–12 FPS** on the GTX 1070 with default settings. The active milestones are:
+| Milestone | Frame-time target | Status |
+| --- | ---: | --- |
+| 10 FPS | 100 ms | Observed in earlier windows; not sustained across all scenes |
+| 15 FPS | 66.7 ms | In progress |
+| 20 FPS | 50 ms | Long-term gameplay target |
 
-1. **Sustained 10–15 FPS** across exterior movement and street traversal on 8 GiB Pascal without VRAM-pressure spikes.
-2. **15 FPS**, then **20+ FPS** with accurate rendering by cutting the remaining ~68% non-mesh CPU/compute/copy overhead and batching mesh expansion further.
+The goal is real rendered frames with correct geometry and lighting, not higher counters obtained by dropping required rendering work. Some passes are still unsupported in the present implementation.
 
 ## Hardware compatibility
 
 | GPU family | Status |
 | --- | --- |
-| NVIDIA Pascal (GTX 10 series) | GTX 1070 primary target (10–12 FPS in current interior/porch scenes); GTX 1080 Ti (community report) ~7.8 FPS median in earlier builds with artifacts; other models unverified |
+| NVIDIA Pascal (GTX 10 series) | GTX 1070 tested; GTX 1080 Ti (by ghnb90909) Median of 7.8 FPS, with artifacts, crashes after 5 minutes; other models unverified |
 | NVIDIA Maxwell (GTX 900 series) / Turing (GTX 16 series) | Not tested on this fork |
 | AMD RDNA 1 (RX 5000 series) | Compatibility target; not tested |
 | AMD Polaris / Vega | Unverified; hardware and driver limitations may apply |
@@ -75,74 +83,97 @@ Native mesh shader support is **not required for the experimental fallback path*
 
 ## Current development progress
 
-- **Portable mesh pipeline**: Portable mesh expansion, indirect rendering and validated triangle-strip barycentric rasterization on hardware without native mesh shaders (`64/64` sampled pixels matched an equivalent triangle list).
-- **Mesh & indirect batching**: Coalesced packed mesh-raster `ExecuteIndirect` runs, unified expanded mesh batches, grouped mesh-expansion dispatches, eight-source indirect argument batching, and mesh-expansion fast-bind deduplication (`VICTORY_MESH_EXPAND_FAST_BIND`).
-- **CPU recording & synchronization fast paths**: Ported CPU command-list recording, `OPT_VIEW_MIRROR`, `FAST_HEAP_TABLES`, and `OPT_RELEASE_HELD` fast paths, reduced `card_steps` planning locks/allocations, and serialized `ID3D12PipelineLibrary1` calls and `ID3D12RootSignature` cache misses (`VICTORY_LIBRARY_LOCK`, `VICTORY_ROOT_SIGNATURE_CACHE`).
-- **8 GiB VRAM residency management**: Tightened critical VRAM eviction thresholds (`91% / < 600 MiB` critical, `500 ms` sweep, `1536 MiB` target-room reserve on `<= 8 GiB` adapters) and gated texture prefetch under memory pressure.
-- **Image quality & upscaling**:
-  - Replaced the broken FSR4 NewBE chain with a host 2-pass TAAU + RCAS upscale chain (`1280 × 720 -> 1920 × 1080`) and retained `GUARD_BR` shader optimization in the Performance preset.
-  - Eliminated global 3D LUT quantization / JPEG-like sky and wall banding by upgrading point-mip bilinear static samplers (`0x14 -> 0x15`) while preventing deduplication collisions between identical high-LOD (`>= 12.0`) static samplers.
-  - Kept `CS_ScreenProbes_ActivateRays` active without BVH, resolving rainbow bands on blinds, foliage and skin/surface lighting.
-  - Corrected missing water tiles near the player, ambient indoor lighting fallback, unused depth-SRV binding, and close-range hair/beard rendering in tested scenes.
-- **DXIL & diagnostics**: Native high-word integer multiply lowering (`19,024 / 19,125` recorded Wave32 shaders validated), programmatic PIX / GPU capture & `R9G9B9E5` (`DXGI_FORMAT_R32_UINT`) RGB dump decoding, and async Present worker state tracking (eliminating startup D3D12 error `538`).
-- **Native Launcher (`deVIant Launcher`)**: Early-build Rust/egui launcher (UI and features not final) with runtime selection, Xbox Series S/X & named profiles, Shader Center precompilation/warming, save backups and diagnostics.
+- Portable mesh expansion and indirect rendering on hardware without native mesh shaders.
+- Portable barycentric geometry path with triangle-strip support: a GTX 1070 hardware test matched all 64 sampled pixels against an equivalent triangle list.
+- Indirect argument batching with up to eight input sources; zero recorded mesh-expansion overflow in the selected validation runs.
+- More precise resource lifetime and barrier handling, including retirement of stale clamped indirect arguments.
+- Reduced submission waits through guarded mirroring of eligible placed fills; experiments that produced visual regressions were rejected.
+- Async Present now reads resource state after the preceding submissions on its worker. Three GTX 1070 Debug Layer startup runs with async submission had zero occurrences of the previously reproducible error 538.
+- Corrected a water tile list that omitted selected tiles. Broad dark bands near the player were absent in follow-up exterior captures. Distant rectangular patches remain.
+- DXIL uses native high-word integer multiply for the affected lowering. The same 19,024 of 19,125 shaders from a recorded Wave32 translation set validated before and after the change. The frame-time effect is still unmeasured.
+- Ambient lighting fallback for indoor and shaded scenes, and correction of an unused depth-SRV binding.
+- Close-range hair and beard rendering observed in some recent captures; other hair cases still require validation.
+- Local GPU capture, replay, shader inspection and timing tools inherited from VIctory and extended for diagnosis. A programmatic PIX GPU capture on GTX 1070 also produced a readable event list with temporary storage on NVMe.
 
-Selected runs report zero `nvlddmkm` and zero D3D12 errors, though this is not yet a guarantee of crash-free end-to-end gameplay or complete rendering fidelity.
+Selected runs reported no `nvlddmkm` events, but that is not proof of crash-free gameplay or complete GPU correctness.
 
 ## Known issues
 
-- **Non-mesh frame-time dominance**: Roughly 68% of exterior frame time remains outside mesh expansion (CPU recording + non-mesh compute/copy passes), and roughly 32% is mesh expansion.
-- **Exterior movement spikes**: Free-roam street transitions can still push 8 GiB VRAM usage high enough to cause periodic frame-time spikes and streaming delays.
-- **Interior 1-px fireflies**: Isolated single-pixel bright spikes remain on some dark indoor surfaces (localized to pre-tonemap GI/probe compute targets).
-- **Incomplete shader & RT coverage**: Certain mesh-pixel signatures, wave64 compute shaders and BVH/ray-tracing passes remain unsupported or skipped on GTX 1070.
-- **Remaining visual artifacts**: Rectangular patches on distant water, intermittent close-range hair/reflection/skin edge cases, occasional indoor lighting smears, brief window-frame geometry dropouts and first-open blank screen on the in-game phone (often recovers on reopen).
-- **Stability & replay fidelity**: Occasional title access violations or D3D12 device/command-list failures; local frame capture/replay may omit GPU addresses, descriptors or barriers.
+- Incomplete rendering: certain mesh-pixel signatures, wave64 compute programs, and BVH/ray-tracing passes remain unsupported or skipped on the tested path.
+- LOD and texture streaming delays, intermittent missing geometry and stretched triangles. A window frame can disappear briefly in one indoor scene while the grille and exterior remain visible. The cause is still open.
+- Dark rectangles remain on distant water. Some exterior and startup artifacts are visible in the scene HDR buffer before final composition.
+- Dark smears, displaced patches and lighting inconsistencies in some indoor scenes.
+- Intermittent close-range hair defects, excessive reflections and occasional colored skin artifacts. Clean follow-up captures exist, but a reliable fix for every case has not been established.
+- The in-game phone may open with a blank screen and work after reopening.
+- Occasional title access violations or D3D12 device/command-list failures.
+- Frame capture/replay may omit necessary GPU addresses, descriptors or barriers, so replay is not always a faithful reproduction.
 
 ## Build and run
 
-### Requirements
+### deVIant Launcher
 
-- Windows x64 (Windows 10/11) with a Direct3D 12-compatible driver.
-- x86-64 CPU with AVX2, as required by the inherited runtime.
-- Rust with Cargo and the MSVC toolchain (minimum Rust 1.88; prefer the repository's pinned toolchain).
-- Visual Studio C++ Build Tools and a Windows SDK.
-- A complete, legally obtained and compatible Xbox Series title dump supplied by the user. No game executable, assets or pre-generated shaders are distributed in this repository.
-- Sufficient memory and disk space for local shader caches and runtime data outside the repository.
-
-### Build from source (CLI)
-
-Open PowerShell in the repository root:
+The native Windows launcher configures a compatible game package, selects
+Series S or Series X, and starts the runtime with hardware Direct3D 12.
+It can use a `victory.exe` next to the launcher or detect local Cargo
+builds, including `target/diag` and `target/release`.
 
 ```powershell
-# Development / diagnostic build (profile used for local GTX 1070 benchmarks)
+cargo build --locked --release -p victory -p deviant-launcher
+.\target\release\deviant-launcher.exe
+```
+
+On Home, choose the game package, use **Auto Configure (Recommended)**,
+and launch when the status reads **Ready to launch**. Series S is the
+recommended starting profile. Changes are checked and saved automatically.
+Storage contains shader precompilation, pipeline warming and save backup.
+System shows the default adapter's capabilities. Diagnostics streams local
+output and can copy a public report or a PowerShell 7 reproduction command.
+
+See [the launcher guide](docs/deviant-launcher.md) for storage, validation,
+and experimental pre-release packaging.
+
+### Requirements
+
+- Windows x64 (Windows 10/11), with a Direct3D 12-compatible driver.
+- x86-64 CPU with AVX2, as required by the inherited runtime.
+- Rust with Cargo and the MSVC toolchain. The workspace declares Rust 1.88 as its minimum; prefer the repository's pinned toolchain when present.
+- Visual Studio C++ Build Tools and a Windows SDK.
+- A complete, legally obtained and compatible Xbox Series title dump supplied by the user. No game executable, game assets or pre-generated game shaders are distributed as part of the source project.
+- Sufficient memory and disk space for local shader caches and runtime data. The 32 GB / 8 GB setup above is a tested configuration, not a universal minimum.
+
+### Build from source
+
+Open PowerShell in the repository root.
+
+```powershell
+# Development / diagnostic build (the profile used for local benchmarks)
 cargo build --locked --profile diag -p victory --features diagnostics
 
 # Standard release build
 cargo build --release --locked -p victory
 ```
 
-Binaries are written to `target\diag\victory.exe` and `target\release\victory.exe`. Internal crate and binary names remain `victory` for compatibility with upstream.
+Executables are placed in `target\diag\victory.exe` and `target\release\victory.exe`, respectively. The internal executable and crate names remain `victory` for compatibility with the upstream workspace.
 
-### Start directly with the Series S profile
+### Start with the Series S profile
 
-Use a clean PowerShell session so old environment variables do not linger. Replace example paths with your own and keep title files, caches and saves outside the repository.
+Use a clean PowerShell session so old tuning variables do not unintentionally change the run. Replace the example paths with your own. Keep title data and caches outside the repository.
 
 ```powershell
-$env:VICTORY_GAME_DIR  = 'D:\MyTitleDump'
+$env:VICTORY_GAME_DIR = 'D:\MyTitleDump'
 $env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\DeVIant\cache"
-$env:VICTORY_DATA_DIR  = "$env:LOCALAPPDATA\DeVIant\data"
-$env:VICTORY_D3D12_WARP = '0'
+$env:VICTORY_DATA_DIR = "$env:LOCALAPPDATA\DeVIant\data"
 
 .\target\diag\victory.exe run "$env:VICTORY_GAME_DIR\game_scarlett_master.exe" --console series-s --execute
 ```
 
-For the release executable, replace `target\diag` with `target\release`. Hardware rendering is the default when `VICTORY_D3D12_WARP` is `0` or unset. Back up saves and test with copies.
+For the release executable, replace `target\diag` with `target\release` in the command. Hardware rendering is the normal path; leave `VICTORY_D3D12_WARP` unset. Back up your own saves and use copies for experiments.
 
-**Important:** `run` defaults to `series-x` if `--console` is omitted. Always specify `--console series-s` when reproducing GTX 1070 results, and pass `--execute` to start the title.
+**Important:** `run` defaults to `series-x` if `--console` is omitted. Always specify `--console series-s` when reproducing the GTX 1070 results. The `--execute` option is required to actually start the title.
 
 ### Optional configuration file
 
-Instead of environment variables, create an untracked `victory.toml` in the repository root (or point `VICTORY_CONFIG` to an external file):
+Instead of environment variables, create an untracked `victory.toml` in the repository root (or set `VICTORY_CONFIG` to a separate file):
 
 ```toml
 [paths]
@@ -151,32 +182,19 @@ cache_dir = 'D:\DeVIantRuntime\cache'
 data_dir = 'D:\DeVIantRuntime\data'
 ```
 
-Environment variables override `victory.toml`. Keep `data_dir` intact when clearing shader caches (`cache_dir`). Verify resolved paths with:
+Environment variables override the configuration file. The `data_dir` contains persistent runtime data; do not delete it when clearing the shader cache.
 
 ```powershell
 .\target\diag\victory.exe config
 ```
 
-### deVIant Launcher (Early build, not stable for everyone)
-
-> **Work in progress:** `deVIant Launcher` is an early experimental build and is **not yet stable on every setup**. Its layout, UX and feature set are far from final and may change significantly. For the most reliable results today, prefer the direct `victory.exe` CLI workflow above.
-
-The launcher currently provides early **Play**, **Game Setup**, **Shaders** and **Settings** screens (Series S/X profiles, save backups and shader preparation):
-
-```powershell
-cargo build --locked --release -p victory -p deviant-launcher
-.\target\release\deviant-launcher.exe
-```
-
-See [the launcher guide](docs/deviant-launcher.md) and [the acceptance notes](docs/launcher-rework.md) for current notes.
-
 ### Inherited launch scripts
 
-`Play-VIctory.cmd pareto-residency` and `scripts/play.ps1` apply upstream RTX-oriented overrides or skip explicit Series S defaults. Use the direct `victory.exe run ... --console series-s --execute` command above for clean GTX 1070 runs.
+`Play-VIctory.cmd pareto-residency` explicitly selects Series S but applies inherited RTX-oriented tuning overrides. It can also prefer a pre-existing release executable over a newly compiled one. `scripts/play.ps1` applies upstream tuning and does not explicitly select Series S. Neither script is the recommended clean-default GTX 1070 benchmark entry point. Use the direct command above for reproducibility.
 
 ## Command-line reference
 
-Implemented in `apps/victory/src/main.rs` (pass `--help` for full flags):
+The following subcommands are implemented in `apps/victory/src/main.rs`. Use `--help` for complete argument details.
 
 | Command | Purpose |
 | --- | --- |
@@ -190,21 +208,22 @@ Implemented in `apps/victory/src/main.rs` (pass `--help` for full flags):
 | `victory translate <paths...> --list` | Translate shaders and report unsupported programs |
 | `victory shaders <paths...>` | Precompile discoverable shaders into the local cache |
 | `victory warm --used` | Warm previously used host pipelines |
-| `victory cache-info` | Report the configured D3D12 host's shader translation identity |
 | `victory replay <folder> --loops 5 --timing detailed` | Replay a local GPU capture (diagnostics only) |
 
-Example shader preparation and warming workflow:
+For example:
 
 ```powershell
-.\target\diag\victory.exe shaders "$env:VICTORY_GAME_DIR"
+.\target\diag\victory.exe --help
+.\target\diag\victory.exe run --help
+.\target\diag\victory.exe shaders 'D:\MyTitleDump'
 .\target\diag\victory.exe warm --used
 ```
 
-Shader precompilation does not force unsupported programs to validate. Pipeline warming uses records written when `VICTORY_PIPELINE_BOOK=1` is enabled during gameplay. See [the inherited command reference](docs/README-fxceless.md) and [replay documentation](docs/replay.md) for advanced workflows.
+Shader precompilation can take time. It does not make every unsupported shader compatible. Pipeline warming uses locally recorded pipeline information; enable `VICTORY_PIPELINE_BOOK=1` for a recording run if needed. See [the inherited command reference](docs/README-fxceless.md) and [replay documentation](docs/replay.md) for advanced workflows. Keep all outputs outside the repository.
 
 ### Selected environment variables
 
-Start with defaults (`0` overrides) and toggle one variable at a time when bisecting issues or testing regressions.
+These are existing settings, not a list of recommended overrides. Start with defaults and change one at a time for diagnosis.
 
 | Variable | Meaning |
 | --- | --- |
@@ -213,81 +232,67 @@ Start with defaults (`0` overrides) and toggle one variable at a time when bisec
 | `VICTORY_DATA_DIR` | Persistent runtime data and saves |
 | `VICTORY_CONFIG` | Explicit configuration-file path |
 | `VICTORY_LOG=warn` | Reduce logging verbosity |
-| `VICTORY_D3D12_WARP` | `0` for hardware adapter (default); `1` for WARP software adapter (diagnostics only) |
-| `VICTORY_LIBRARY_LOCK=0` | Disable `ID3D12PipelineLibrary1` synchronization lock (diagnostics/A/B only; default enabled) |
-| `VICTORY_ROOT_SIGNATURE_CACHE=0` | Bypass the host `ID3D12RootSignature` deduplication cache (default enabled) |
-| `VICTORY_KEEP_POINT_MIP=1` | Keep original point-mip static sampler filter `0x14` instead of bilinear mip upgrade `0x15` (LUT banding A/B) |
-| `VICTORY_ACTIVATE_RAYS=0` | Skip `CS_ScreenProbes_ActivateRays` without BVH for A/B comparison |
-| `VICTORY_CARD_ROOM_FOR_TARGETS_MB` | Override target-room VRAM reserve (MiB) used by residency eviction (`1536` default on `<= 8 GiB` cards) |
-| `VICTORY_OPT_VIEW_MIRROR=0` | Disable placed/view mirror CPU fast path for A/B testing |
-| `VICTORY_FAST_HEAP_TABLES=0` | Disable fast heap-table descriptor path for A/B testing |
-| `VICTORY_OPT_RELEASE_HELD=0` | Disable fast release-held optimization for A/B testing |
-| `VICTORY_MESH_EXPAND_FAST_BIND=0` | Disable mesh-expansion fast-bind deduplication for A/B testing |
-| `VICTORY_MESH_EXPANSION=0` | Disable portable mesh expansion (diagnostic only) |
+| `VICTORY_MESH_EXPANSION=0` | Disable the portable mesh expansion path; diagnostic only on unsupported hardware |
 | `VICTORY_MESH_BATCH=0` | Disable mesh batching for A/B testing |
 | `VICTORY_INDIRECT_BATCH=0` | Disable indirect batching for A/B testing |
-| `VICTORY_MESH_TEST=skip` | Skip mesh draws/expansion for non-mesh frame-time isolation (diagnostics only) |
-| `VICTORY_SKIP_PIPELINES` | Comma-separated pipeline hashes to skip for visual bisection (diagnostics only) |
-| `VICTORY_ASYNC_SUBMIT=1` | Opt into preparing submissions on a worker (improves some indoor runs; regressed exterior street runs) |
-| `VICTORY_JOIN_PARTS=8` | Allow up to eight submission parts to share preparation on the async path |
-| `VICTORY_AMBIENT=0.6` | Set the ambient fallback estimate strength |
-| `VICTORY_PIPELINE_BOOK=1` | Record used pipelines for `victory warm --used` |
+| `VICTORY_ASYNC_SUBMIT=1` | Opt into preparing submissions on a worker when the queue supports it |
+| `VICTORY_JOIN_PARTS=8` | Allow up to eight submission parts to share resource preparation on the supported async path |
+| `VICTORY_AMBIENT=0.6` | Set the ambient estimate strength (current default when unset and applicable) |
+| `VICTORY_PIPELINE_BOOK=1` | Record pipeline information for warming |
 | `VICTORY_D3D12_DEBUG=1` | Enable D3D12 Debug Layer (diagnostics build) |
 | `VICTORY_D3D12_DRED=light` | Lightweight device-removed diagnostics (diagnostics build) |
 | `VICTORY_GPU_TIMING=1` | GPU command/list timing (diagnostics build; alters execution timing) |
+| `VICTORY_D3D12_WARP=1` | Software adapter (diagnostics only; not for performance testing) |
 
-Do not enable Debug Layer, captures or `VICTORY_GPU_TIMING=1` for FPS benchmarks.
+Do not enable debug layers, capture or serialized GPU timing for representative FPS measurements. Disabling rendering passes can invalidate comparisons.
 
 ## Roadmap
 
 - [x] Establish an experimental hardware-rendered path on GTX 1070.
 - [x] Add portable triangle-strip handling and validate it on Pascal.
-- [x] Improve indirect batching, mesh-expansion batching and resource synchronization.
-- [x] Rework `deVIant Launcher` with profile, shader warming and save-backup workflows.
-- [x] Replace FSR4 NewBE chain with host 2-pass TAAU + RCAS upscaling and resolve global 3D LUT banding and screen-probe rainbow artifacts.
-- [x] Port CPU command-recording fast paths and add root-signature/pipeline-library thread safety plus 8 GiB VRAM pressure controls.
-- [ ] Cut remaining ~68% non-mesh CPU/compute/copy overhead (`OPT_LIST_REUSE`, `OPT_COPY_BATCH`, `bitcode` optimizations and heavy compute profiling).
-- [ ] Stabilize VRAM and frame pacing during exterior street/movement traversal toward sustained **10–15 FPS** on 8 GiB Pascal.
-- [ ] Batch remaining `MeshExpand` dispatches via `ExecuteIndirect` (`cb0` + root-view coalescing).
-- [ ] Bisect and eliminate pre-tonemap 1-px interior fireflies, complete missing wave64/mesh-pixel/RT shader paths and evaluate official AMD FSR 3.1 Super Resolution.
-- [ ] Reach **15–20+ FPS** in real gameplay on GTX 1070 and validate RDNA 1 and additional GPU families.
+- [x] Improve indirect batching and address several resource synchronization issues.
+- [ ] Complete missing wave64, mesh-pixel and other rendering paths where feasible.
+- [ ] Improve geometry/LOD streaming and resolve persistent visual defects.
+- [ ] Reduce mesh expansion cost and improve CPU/GPU submission overlap.
+- [ ] Integrate official AMD FSR 3.1 Super Resolution through the pre-upscale render path, if feasible, without frame generation. No implementation or FSR performance claim yet.
+- [ ] Reach sustained 15 FPS, then 20 FPS, with correct rendering in actual gameplay on GTX 1070.
+- [ ] Validate compatibility on RDNA 1 and additional GPU families.
 
 ## Contributing and reporting results
 
-Reports from different GPU architectures are welcome. Include the GPU and VRAM, CPU, RAM, OS build, driver version, commit/build profile, console profile, generic scene description and resolution, median frame time, FPS, run duration, whether caches were warm and any non-default environment overrides.
+Reports from different GPU architectures are welcome. Include the GPU and VRAM, CPU, RAM, operating system, driver version, commit/build, console profile, scene and resolution. If available, include median frame time, average FPS, test duration and known rendering errors. Specify whether the shader cache was warm and whether any diagnostics or rendering overrides were enabled.
 
-Before committing or submitting changes, run the workspace gates:
+Before submitting changes, run the applicable workspace checks:
 
 ```powershell
-cargo build --locked --profile diag -p victory --features diagnostics
-cargo check --locked -p victory --no-default-features
-cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo check --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
 cargo xtask policy
 ```
 
-Install the asset-policy pre-commit hook with `cargo xtask install-hooks`. Never attach proprietary game files, extracted shaders, dumps, raw diagnostic logs or gameplay screenshots to issues or PRs; see [asset policy](docs/asset-policy.md).
+Install the supplied pre-commit hooks with `cargo xtask install-hooks` if the repository includes `.githooks`. Tests that depend on actual hardware or local title files may require a suitable Windows test system. Do not submit proprietary files, extracted shaders, game screenshots or captures with issues or contributions; the inherited asset policy also excludes these from the repository.
 
 ## Project structure
 
 | Directory | Role |
 | --- | --- |
 | `apps/victory` | CLI and runtime entry point |
-| `apps/deviant-launcher` | Native Rust/egui launcher, profiles, Shader Center and diagnostics |
-| `crates/victory-gpu` | D3D12 backend, resource/VRAM management and portable rendering fallback |
-| `crates/victory-shader` | GFX10-to-DXIL shader translation and portable mesh expansion |
-| `crates/victory-hle` | Console runtime services and API compatibility |
+| `crates/victory-gpu` | D3D12 backend, resource management and rendering fallback |
+| `crates/victory-shader` | Shader translation and portable mesh expansion |
+| `crates/victory-hle` | Console runtime and API compatibility |
 | `crates/victory-loader`, `victory-pe` | Native executable loading and PE inspection |
 | `crates/victory-formats`, `victory-pipeline`, `victory-game` | Format support and local asset/cache processing |
 | `crates/victory-core` | Configuration, logging and asset policy |
 | `xtask` | Repository maintenance and policy checks |
-| `docs` | Architecture, launcher and technical documentation |
+| `docs` | Architecture and inherited technical documentation |
 
-See [architecture](docs/architecture.md), [technical findings](docs/findings.md), [bug journal](docs/bug-journal.md) and [asset policy](docs/asset-policy.md).
+See [architecture](docs/architecture.md), [technical findings](docs/findings.md), and [asset policy](docs/asset-policy.md). Some inherited documentation describes upstream hardware and results rather than DeVIant's Pascal development branch.
 
 ## Credits
 
-DeVIant builds on the work of the VIctory community. Upstream attributions are preserved below; their work is not claimed as original to DeVIant.
+DeVIant builds on the work of the VIctory community. The existing upstream README attributes the following projects and contributors; their work is not claimed as original to DeVIant.
 
 - [Marvisak / VIctory](https://github.com/Marvisak/VIctory) — original compatibility layer, loader, runtime, D3D12 backend and shader recompiler.
 - [fxceless / victory-fork](https://github.com/fxceless/victory-fork) — upstream fork and incorporated contributions.
@@ -295,7 +300,6 @@ DeVIant builds on the work of the VIctory community. Upstream attributions are p
 - [codec-d / cool_fox](https://github.com/codec-d/cool_fox) — inherited development tree; repository availability may vary.
 - [DexNom / VIctory](https://github.com/DexNom/VIctory) — ray-tracing fixes, cube gradients and sparse textures.
 - [Belobug / VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) — ambient lighting and pipeline work, including contributions by romainhedouin.
-- CNF Larp (GPL-3.0-or-later) — CPU command-recording, view-mirror and descriptor fast-path patterns adapted for DeVIant.
 - [FQY55kai / ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [myokex / victory-amd](https://github.com/myokex/victory-amd), Geckomacabre, cxy0072019-sketch, Spexivus, joroyt, tightfall, Joshua Odom, and other upstream contributors.
 - [XCL](https://github.com/ivall/xcl) — referenced by upstream for comparative research; the inherited README states no XCL code was incorporated.
 

@@ -156,9 +156,6 @@ enum Command {
     Config,
     /// Report the runtime build and compiled capabilities.
     BuildInfo,
-    /// Report the shader cache identity for the selected D3D12 host.
-    #[cfg(windows)]
-    CacheInfo,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -242,14 +239,6 @@ fn main() -> Result<()> {
                 println!("commit={commit}");
             }
             println!("diagnostics={}", cfg!(all(windows, feature = "diagnostics")));
-            println!("debug_assertions={}", cfg!(debug_assertions));
-            Ok(())
-        }
-        #[cfg(windows)]
-        Command::CacheInfo => {
-            let key = victory_hle::shader_cache_identity()
-                .ok_or_else(|| anyhow::anyhow!("could not initialize the D3D12 host for cache inspection"))?;
-            println!("shader_key={}", blake3::Hash::from(key).to_hex());
             Ok(())
         }
     }

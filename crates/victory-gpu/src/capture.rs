@@ -705,15 +705,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
         48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
         // Single channels (and depth planes): shown as grey.
-        39..=41 | 43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
-        42 => (
-            4,
-            Box::new(move |b| {
-                let v = u32_at(b, 0);
-                let scale = 2f32.powi((v >> 27) as i32 - 24);
-                [0, 1, 2].map(|k| ((v >> (9 * k)) & 0x1ff) as f32 * scale)
-            }),
-        ),
+        39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         44..=47 => (4, Box::new(move |b| [(u32_at(b, 0) & 0xff_ffff) as f32; 3])),
         53..=54 => (2, Box::new(move |b| [half(u16_at(b, 0)); 3])),
@@ -725,7 +717,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| decode(px(x, y, n)))
         .collect();
-    let grey = matches!(format, 19..=22 | 39..=41 | 43..=47 | 53..=65);
+    let grey = matches!(format, 19..=22 | 39..=47 | 53..=65);
     let finite = values.iter().flatten().copied().filter(|v| v.is_finite());
     let (low, high) = if grey {
         finite.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)))
@@ -811,7 +803,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     }
     // Float colours (scene light) go through a cube root: scaled linearly,
     // a night scene under one lamp of 50 units came out all black.
-    let curved = matches!(format, 1..=2 | 9..=10 | 26 | 42);
+    let curved = matches!(format, 1..=2 | 9..=10 | 26);
     for v in values {
         let c = v.map(|c| {
             let t = ((c - low) / range).clamp(0.0, 1.0);
@@ -1026,14 +1018,5 @@ mod tests {
         assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
-    }
-
-    #[test]
-    fn r32_uint_packed_r9g9b9e5_decodes_as_rgb() {
-        let word = (256u32 | (64 << 9) | (15 << 27)).to_le_bytes();
-        assert_eq!(
-            super::to_rgba(42, 1, 1, 4, &word),
-            Some(vec![255, (0.25f32.cbrt() * 255.0) as u8, 0, 255])
-        );
     }
 }
