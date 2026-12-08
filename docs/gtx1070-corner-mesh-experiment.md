@@ -27,7 +27,7 @@ The profiler emits one summary after each 300-frame window. It reports:
 
 Indirect arguments are GPU-resident and may not be current in the CPU shadow when the command is recorded. The profiler therefore counts indirect dispatches but does not guess their group counts or include them in the direct-size buckets.
 
-The report is emitted when the next window begins. Let the title run for at least 301 frames to receive the first complete window. The profiler is diagnostics-only and adds CPU work; unset it for representative FPS measurements.
+The first report is emitted at frame 301 and covers frames 1–300. Let the title run for at least 301 frames to receive the first complete window. The profiler is diagnostics-only and adds CPU work; unset it for representative FPS measurements.
 
 ## Candidate constraints
 

@@ -642,7 +642,7 @@ fn profile_mesh_dispatch(name: &str, groups: Option<u32>) {
     const WINDOW_FRAMES: u64 = 300;
     static PROFILE: OnceLock<Mutex<MeshProfileWindow>> = OnceLock::new();
     let frame = crate::frame::current();
-    let window = frame / WINDOW_FRAMES;
+    let window = frame.saturating_sub(1) / WINDOW_FRAMES;
     let profile = PROFILE.get_or_init(|| Mutex::new(MeshProfileWindow::default()));
     let finished = {
         let mut current = profile.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,7 +698,7 @@ fn report_mesh_profile(
         .collect();
     let average = total.direct_groups as f64 / total.direct_dispatches.max(1) as f64;
     tracing::info!(
-        frame_start = window * 300,
+        frame_start = window * 300 + 1,
         frame_end = (window + 1) * 300,
         dispatches = total.dispatches,
         direct_dispatches = total.direct_dispatches,
